@@ -137,7 +137,10 @@ Receivers use announcements as hints:
 An existing member creates an invite token and stores it in `.lil/invites.json`.
 The ticket encodes a version byte, the issuer node ID, the token secret, and
 the issuer's `host:port` endpoints (detected from local interfaces, or set
-with `--endpoint`). Tokens are single-use and expire.
+with `--endpoint`). Tokens are single-use and expire. Creation and consumption
+hold the same interprocess lock (`.lil/invites.lock`) throughout each storage
+transaction, so CLI commands and concurrent join requests cannot reuse a token
+or overwrite each other's changes.
 
 ### Join Flow
 

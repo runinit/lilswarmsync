@@ -97,6 +97,7 @@ State is stored inside the synced folder under `.lil/`:
 | `sync.log` | Daemon log file (rolling, 10 MB cap) |
 | `peers.json` | Known peers and group membership |
 | `invites.json` | Pending invite tokens |
+| `invites.lock` | Interprocess lock for creating and consuming invite tokens |
 | `entries.bin` | Persisted entry index (survives restarts) |
 | `lamport` | Persisted Lamport clock |
 | `gc-watermark.bin` | Persisted tombstone garbage-collection watermark |

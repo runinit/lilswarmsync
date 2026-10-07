@@ -214,6 +214,7 @@ struct PendingInvite {
 }
 
 pub fn add_invite(path: &Path, secret: &str, expires_at_ms: u64) -> io::Result<()> {
+    let _lock = lock_invites(path)?;
     let mut invites = load_invites(path)?;
     let now = now_ms()?;
     invites.retain(|invite| invite.expires_at_ms > now);
@@ -225,6 +226,7 @@ pub fn add_invite(path: &Path, secret: &str, expires_at_ms: u64) -> io::Result<(
 }
 
 pub fn consume_invite(path: &Path, secret: &str) -> io::Result<bool> {
+    let _lock = lock_invites(path)?;
     let mut invites = load_invites(path)?;
     let original_len = invites.len();
     let now = now_ms()?;
@@ -249,6 +251,22 @@ pub fn consume_invite(path: &Path, secret: &str) -> io::Result<bool> {
         save_invites(path, &invites)?;
     }
     Ok(found)
+}
+
+fn lock_invites(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Lock a stable sibling, not invites.json itself: atomic saves replace
+    // that file's inode. Both the daemon and invitation CLI use this lock.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 pub fn generate_secret() -> io::Result<[u8; 32]> {
@@ -338,6 +356,98 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_invite_updates_preserve_unrelated_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("invites.json");
+        let expires = now_ms().unwrap() + 60_000;
+        let barrier = std::sync::Barrier::new(16);
+        for i in 0..8 {
+            add_invite(&path, &format!("old-{i}"), expires).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    assert!(consume_invite(path, &format!("old-{i}")).unwrap());
+                });
+                scope.spawn(move || {
+                    barrier.wait();
+                    add_invite(path, &format!("new-{i}"), expires).unwrap();
+                });
+            }
+        });
+        for i in 0..8 {
+            assert!(!consume_invite(&path, &format!("old-{i}")).unwrap());
+            assert!(consume_invite(&path, &format!("new-{i}")).unwrap());
+        }
+    }
+
+    #[test]
+    fn invite_is_single_use_across_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("invites.json");
+        add_invite(&path, "test-ticket", now_ms().unwrap() + 60_000).unwrap();
+        let mut children = Vec::new();
+        for i in 0..8 {
+            children.push(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "group::tests::consume_invite_process_worker"])
+                    .env("LILSYNC_INVITE_TEST_DIR", tmp.path())
+                    .env("LILSYNC_INVITE_TEST_WORKER", i.to_string())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(0..8).all(|i| tmp.path().join(format!("ready-{i}")).exists()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "invite workers did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::write(tmp.path().join("go"), []).unwrap();
+        for child in &mut children {
+            assert!(child.wait().unwrap().success());
+        }
+        let consumed = (0..8)
+            .filter(|i| {
+                fs::read_to_string(tmp.path().join(format!("result-{i}"))).unwrap() == "true"
+            })
+            .count();
+        assert_eq!(consumed, 1);
+        assert!(!consume_invite(&path, "test-ticket").unwrap());
+    }
+
+    // Invoked by invite_is_single_use_across_processes in separate processes.
+    #[test]
+    fn consume_invite_process_worker() {
+        let Some(directory) = std::env::var_os("LILSYNC_INVITE_TEST_DIR") else {
+            return;
+        };
+        let directory = PathBuf::from(directory);
+        let worker = std::env::var("LILSYNC_INVITE_TEST_WORKER").unwrap();
+        fs::write(directory.join(format!("ready-{worker}")), []).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !directory.join("go").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent did not release workers"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let consumed = consume_invite(&directory.join("invites.json"), "test-ticket").unwrap();
+        fs::write(
+            directory.join(format!("result-{worker}")),
+            consumed.to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn member_merge_keeps_newest_lamport() {
         let tmp = tempfile::tempdir().unwrap();
         let local = node(1);
@@ -370,8 +480,7 @@ mod tests {
     fn merge_members_rejects_invalid_ids() {
         let tmp = tempfile::tempdir().unwrap();
         let local = node(1);
-        let mut state =
-            GroupState::load_or_init(tmp.path().join("peers.json"), local).unwrap();
+        let mut state = GroupState::load_or_init(tmp.path().join("peers.json"), local).unwrap();
 
         let update = state
             .merge_members(vec![
