@@ -454,24 +454,11 @@ async fn materialize_shared_object(
     shared_tmp_path: &PathBuf,
     own_tmp_path: &PathBuf,
 ) -> io::Result<()> {
-    match tokio::fs::hard_link(shared_tmp_path, own_tmp_path).await {
-        Ok(()) => Ok(()),
-        Err(link_err) => tokio::fs::copy(shared_tmp_path, own_tmp_path)
-            .await
-            .map(|_| ())
-            .map_err(|copy_err| {
-                io::Error::new(
-                    copy_err.kind(),
-                    format!(
-                        "link {} to {} failed: {}; copy failed: {}",
-                        shared_tmp_path.display(),
-                        own_tmp_path.display(),
-                        link_err,
-                        copy_err
-                    ),
-                )
-            }),
-    }
+    // These files are renamed into independent user-visible destinations.
+    // Sharing a writable inode would couple subsequent edits and permissions.
+    tokio::fs::copy(shared_tmp_path, own_tmp_path)
+        .await
+        .map(|_| ())
 }
 
 fn log_applied(change: &Change) {
@@ -524,6 +511,32 @@ fn normalize_prefix(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_download_targets_have_independent_content_and_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        std::fs::write(&shared, "original").unwrap();
+        materialize_shared_object(&shared, &first).await.unwrap();
+        materialize_shared_object(&shared, &second).await.unwrap();
+
+        std::fs::write(&first, "edited").unwrap();
+        assert_eq!(std::fs::read(&second).unwrap(), b"original");
+        assert_eq!(std::fs::read(&shared).unwrap(), b"original");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
 
     #[test]
     fn download_coordinator_allows_one_claim_per_object() {
