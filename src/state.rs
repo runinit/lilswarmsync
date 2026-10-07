@@ -210,16 +210,28 @@ impl FolderState {
     /// Apply a batch of remote entries in order, then update the trees and
     /// persist the index once. Equivalent to sequential `apply_remote_entry`
     /// calls but with one tree update and one save for the whole batch.
+    /// On failure, finalize earlier successful entries before returning the
+    /// error; later entries are not applied and their receive files are removed.
     pub fn apply_remote_entries(
         &mut self,
         batch: Vec<(Entry, Option<PathBuf>)>,
     ) -> io::Result<Vec<Change>> {
         let mut all_changes = Vec::new();
         let mut changed_paths = Vec::new();
+        let mut failure = None;
         for (remote, tmp) in batch {
-            let changes =
-                self.apply_remote_entry_core(remote, tmp.as_deref(), &mut changed_paths)?;
-            all_changes.extend(changes);
+            if failure.is_none() {
+                match self.apply_remote_entry_core(remote, tmp.as_deref(), &mut changed_paths) {
+                    Ok(changes) => {
+                        all_changes.extend(changes);
+                        continue;
+                    }
+                    Err(err) => failure = Some(err),
+                }
+            }
+            if let Some(tmp) = tmp {
+                let _ = fs::remove_file(tmp);
+            }
         }
         if !changed_paths.is_empty() {
             update_tree_snapshot(&mut self.tree, &self.entries, &changed_paths, |_| true);
@@ -229,7 +241,10 @@ impl FolderState {
             self.save_lamport();
             self.save_entries();
         }
-        Ok(all_changes)
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(all_changes),
+        }
     }
 
     fn apply_remote_entry_core(
@@ -1140,6 +1155,58 @@ mod tests {
         assert_eq!(sequential.entries, batched.entries);
         assert_eq!(sequential.root_hash(), batched.root_hash());
         assert_eq!(sequential.live_root_hash(), batched.live_root_hash());
+    }
+
+    #[test]
+    fn batch_failure_persists_successful_entries_and_updates_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "local").unwrap();
+        fs::write(tmp.path().join("blocked"), "not a directory").unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        let mut deleted = state.entry("a.txt").unwrap();
+        deleted.kind = EntryKind::Tombstone;
+        deleted.content_hash = None;
+        deleted.version = Version {
+            lamport: 10,
+            origin: "node-b".to_string(),
+        };
+        let failed = Entry {
+            path: "blocked/child.txt".to_string(),
+            kind: EntryKind::File,
+            content_hash: Some(*blake3::hash(b"remote").as_bytes()),
+            symlink_target: None,
+            size: 6,
+            mode: None,
+            version: Version {
+                lamport: 11,
+                origin: "node-b".to_string(),
+            },
+        };
+        let received = state.tmp_recv_path(&failed);
+        fs::write(&received, "remote").unwrap();
+        assert!(
+            state
+                .apply_remote_entries(vec![(deleted.clone(), None), (failed, Some(received.clone()))])
+                .is_err()
+        );
+
+        assert!(!tmp.path().join("a.txt").exists());
+        assert!(!received.exists());
+        assert_eq!(state.entry("a.txt"), Some(deleted.clone()));
+        assert_eq!(state.root_hash(), derive_tree(&state.entries).root_hash);
+        assert_eq!(
+            state.live_root_hash(),
+            derive_live_tree(&state.entries).root_hash
+        );
+        assert_eq!(
+            load_saved_entries(&tmp.path().join(STATE_DIR)).unwrap(),
+            state.entries
+        );
+        assert_eq!(
+            load_saved_lamport(&tmp.path().join(STATE_DIR)),
+            state.lamport
+        );
+        assert!(state.apply_remote_entry(deleted, None).unwrap().is_empty());
     }
 
     #[cfg(unix)]
