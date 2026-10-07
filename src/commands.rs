@@ -4,10 +4,11 @@
 use crate::cli::{encode_ticket, parse_join_ticket};
 use crate::endpoints::{self, AddressBook, PeerInfo};
 use crate::group::{GroupState, add_invite, generate_secret, now_ms};
-use crate::identity::Identity;
+use crate::identity::{Identity, NodeId};
 use crate::rpc::RpcClient;
 use crate::state::{Entry, EntryKind, hex, load_stored_entries};
 use crate::tree::derive_tree;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -101,13 +102,20 @@ pub fn peers_cmd(state_dir: &Path) -> io::Result<()> {
     let node_id = identity.node_id();
     let peers_path = state_dir.join(PEERS_FILE);
     let group = GroupState::load_or_init(peers_path, node_id)?;
+    let addresses = endpoints::load_address_book(state_dir);
     for member in group.members() {
         let marker = if member.id == node_id.to_string() {
             " [self]"
         } else {
             ""
         };
-        println!("{:?} {}{}", member.status, member.id, marker);
+        println!(
+            "{:?} {}{}{}",
+            member.status,
+            member.id,
+            marker,
+            peer_name_suffix(&addresses, &member.id)
+        );
     }
     Ok(())
 }
@@ -133,6 +141,7 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
     let identity = Identity::load_or_create(&state_dir.join(KEY_FILE))?;
     let node_id = identity.node_id();
     let group = GroupState::load_or_init(state_dir.join(PEERS_FILE), node_id)?;
+    let addresses = endpoints::load_address_book(&state_dir);
     let members = group.members();
     let others: Vec<_> = members
         .iter()
@@ -147,10 +156,11 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
             ""
         };
         println!(
-            "  {:8}  {}{}",
+            "  {:8}  {}{}{}",
             format!("{:?}", member.status),
             member.id.get(..16).unwrap_or(&member.id),
-            marker
+            marker,
+            peer_name_suffix(&addresses, &member.id)
         );
     }
     if others.is_empty() {
@@ -158,6 +168,16 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn peer_name_suffix(addresses: &HashMap<NodeId, PeerInfo>, id: &str) -> String {
+    id.parse::<NodeId>()
+        .ok()
+        .and_then(|id| addresses.get(&id))
+        .and_then(|info| info.name.as_deref())
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("  {name}"))
+        .unwrap_or_default()
 }
 
 fn daemon_running_status(state_dir: &Path) -> String {
