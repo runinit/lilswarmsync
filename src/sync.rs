@@ -38,6 +38,52 @@ struct DownloadState {
     waiters: usize,
     claimed_targets: HashSet<DownloadTarget>,
     result: Option<Result<PathBuf, String>>,
+    tmp_path: Option<PathBuf>,
+}
+
+// Every participant must release its slot even if its future is aborted.
+struct DownloadLease {
+    coordinator: DownloadCoordinator,
+    content_hash: [u8; 32],
+    slot: Arc<DownloadSlot>,
+    leader: bool,
+}
+
+impl Drop for DownloadLease {
+    fn drop(&mut self) {
+        if self.leader {
+            let mut state = self.slot.state.lock().expect("download slot poisoned");
+            if state.result.is_none() {
+                state.result = Some(Err("download cancelled".to_string()));
+                self.slot.notify.notify_waiters();
+            }
+        }
+        if let Some(path) = self.coordinator.release(self.content_hash, &self.slot) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl DownloadSlot {
+    async fn wait_result(&self) -> io::Result<PathBuf> {
+        loop {
+            // Register before checking the result so a concurrent completion
+            // cannot notify between the check and the start of the wait.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let result = self
+                .state
+                .lock()
+                .expect("download slot poisoned")
+                .result
+                .clone();
+            if let Some(result) = result {
+                return result.map_err(io::Error::other);
+            }
+            notified.await;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
@@ -70,11 +116,22 @@ impl DownloadCoordinator {
                 waiters: 1,
                 claimed_targets: HashSet::new(),
                 result: None,
+                tmp_path: None,
             }),
             notify: Notify::new(),
         });
         active.insert(content_hash, Arc::clone(&slot));
         (slot, true)
+    }
+
+    fn acquire_lease(&self, content_hash: [u8; 32]) -> DownloadLease {
+        let (slot, leader) = self.acquire(content_hash);
+        DownloadLease {
+            coordinator: self.clone(),
+            content_hash,
+            slot,
+            leader,
+        }
     }
 
     fn claim_target(slot: &Arc<DownloadSlot>, entry: &crate::state::Entry) -> bool {
@@ -91,10 +148,7 @@ impl DownloadCoordinator {
         if state.waiters != 0 {
             return None;
         }
-        let shared_tmp = state
-            .result
-            .as_ref()
-            .and_then(|result| result.as_ref().ok().cloned());
+        let shared_tmp = state.tmp_path.clone();
         if active
             .get(&content_hash)
             .is_some_and(|active_slot| Arc::ptr_eq(active_slot, slot))
@@ -379,10 +433,12 @@ async fn fetch_object_once(
     expected_size: u64,
     entry: &crate::state::Entry,
 ) -> io::Result<Option<PathBuf>> {
-    let (slot, leader) = downloads.acquire(content_hash);
+    let lease = downloads.acquire_lease(content_hash);
+    let slot = &lease.slot;
 
-    if leader {
+    if lease.leader {
         let shared_tmp_path = state.read().await.tmp_recv_path(entry);
+        slot.state.lock().expect("download slot poisoned").tmp_path = Some(shared_tmp_path.clone());
         tracing::debug!(
             "download leader peer={} object={} path={}",
             peer,
@@ -407,30 +463,9 @@ async fn fetch_object_once(
         );
     }
 
-    let shared_tmp_path = loop {
-        let result = {
-            slot.state
-                .lock()
-                .expect("download slot poisoned")
-                .result
-                .clone()
-        };
-        match result {
-            Some(Ok(path)) => break path,
-            Some(Err(err)) => {
-                if let Some(path) = downloads.release(content_hash, &slot) {
-                    let _ = tokio::fs::remove_file(path).await;
-                }
-                return Err(io::Error::other(err));
-            }
-            None => slot.notify.notified().await,
-        }
-    };
+    let shared_tmp_path = slot.wait_result().await?;
 
-    if !DownloadCoordinator::claim_target(&slot, entry) {
-        if let Some(path) = downloads.release(content_hash, &slot) {
-            let _ = tokio::fs::remove_file(path).await;
-        }
+    if !DownloadCoordinator::claim_target(slot, entry) {
         tracing::debug!(
             "download joined in-flight object={} path={} target already claimed",
             hex(content_hash),
@@ -441,9 +476,6 @@ async fn fetch_object_once(
 
     let own_tmp_path = state.read().await.tmp_recv_path(entry);
     let materialized = materialize_shared_object(&shared_tmp_path, &own_tmp_path).await;
-    if let Some(path) = downloads.release(content_hash, &slot) {
-        let _ = tokio::fs::remove_file(path).await;
-    }
     if materialized.is_err() {
         let _ = tokio::fs::remove_file(&own_tmp_path).await;
     }
@@ -511,6 +543,59 @@ fn normalize_prefix(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn aborted_download_leader_wakes_waiters_and_allows_retry() {
+        let coordinator = DownloadCoordinator::default();
+        let hash = [7; 32];
+        let tmp = tempfile::tempdir().unwrap();
+        let partial = tmp.path().join("partial");
+        std::fs::write(&partial, "partial transfer").unwrap();
+        let leader = coordinator.acquire_lease(hash);
+        leader.slot.state.lock().unwrap().tmp_path = Some(partial.clone());
+        let waiter = coordinator.acquire_lease(hash);
+        assert!(!waiter.leader);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _leader = leader;
+            ready_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+
+        let err =
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiter.slot.wait_result())
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        drop(waiter);
+        assert!(coordinator.active.lock().unwrap().is_empty());
+        assert!(!partial.exists());
+        assert!(coordinator.acquire_lease(hash).leader);
+    }
+
+    #[tokio::test]
+    async fn aborted_download_waiter_releases_its_slot() {
+        let coordinator = DownloadCoordinator::default();
+        let hash = [7; 32];
+        let leader = coordinator.acquire_lease(hash);
+        let waiter = coordinator.acquire_lease(hash);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            ready_tx.send(()).unwrap();
+            waiter.slot.wait_result().await
+        });
+        ready_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(leader.slot.state.lock().unwrap().waiters, 1);
+        drop(leader);
+        assert!(coordinator.active.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn shared_download_targets_have_independent_content_and_permissions() {
