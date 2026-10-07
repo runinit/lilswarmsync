@@ -124,7 +124,14 @@ pub(crate) fn update_tree_snapshot(
             })
             .unwrap_or_default();
 
-        if node_path.is_empty() || !direct_entries.is_empty() || !direct_children.is_empty() {
+        let is_directory = entries
+            .get(node_path)
+            .is_some_and(|entry| entry.kind == EntryKind::Dir && include(entry));
+        if node_path.is_empty()
+            || is_directory
+            || !direct_entries.is_empty()
+            || !direct_children.is_empty()
+        {
             let prefix = display_prefix(node_path);
             let hash = hash_node(&prefix, &direct_entries, &direct_children);
             snapshot.nodes.insert(

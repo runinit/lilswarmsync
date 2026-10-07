@@ -1020,6 +1020,56 @@ mod tests {
     }
 
     #[test]
+    fn incremental_trees_retain_empty_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        let directory = tmp.path().join("empty");
+        fs::create_dir(&directory).unwrap();
+        state.apply_paths(vec![directory.clone()]).unwrap();
+        assert_eq!(state.root_hash(), derive_tree(&state.entries).root_hash);
+        assert_eq!(
+            state.live_root_hash(),
+            derive_live_tree(&state.entries).root_hash
+        );
+        assert!(state.tree.nodes.contains_key("empty"));
+        assert!(state.live_tree.nodes.contains_key("empty"));
+
+        let child = directory.join("child.txt");
+        fs::write(&child, "content").unwrap();
+        state.apply_paths(vec![child.clone()]).unwrap();
+        fs::remove_file(&child).unwrap();
+        state.apply_paths(vec![child]).unwrap();
+        assert_eq!(state.root_hash(), derive_tree(&state.entries).root_hash);
+        assert_eq!(
+            state.live_root_hash(),
+            derive_live_tree(&state.entries).root_hash
+        );
+        assert!(state.live_tree.nodes.contains_key("empty"));
+    }
+
+    #[test]
+    fn remote_empty_directory_root_survives_full_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        let remote = Entry {
+            path: "empty".to_string(),
+            kind: EntryKind::Dir,
+            content_hash: None,
+            symlink_target: None,
+            size: 0,
+            mode: mode(&fs::metadata(tmp.path()).unwrap()),
+            version: Version {
+                lamport: 10,
+                origin: "node-b".to_string(),
+            },
+        };
+        state.apply_remote_entry(remote, None).unwrap();
+        let before = (state.root_hash(), state.live_root_hash());
+        assert!(state.rescan().unwrap().is_empty());
+        assert_eq!(before, (state.root_hash(), state.live_root_hash()));
+    }
+
+    #[test]
     fn scan_ignores_state_and_os_metadata_paths() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir(tmp.path().join(".lil")).unwrap();
