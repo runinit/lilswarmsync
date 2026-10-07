@@ -93,7 +93,7 @@ State is stored inside the synced folder under `.lil/`:
 | `port` | Persisted RPC listen port (reused across restarts) |
 | `endpoints.json` | Last known peer addresses |
 | `daemon.lock` | Exclusive process lock |
-| `daemon.pid` | PID of the running daemon (written by `start`, removed by `stop`) |
+| `daemon.pid` | PID of the background daemon (written after acquiring the daemon lock, removed on exit or by `stop`) |
 | `sync.log` | Daemon log file (rolling, 10 MB cap) |
 | `peers.json` | Known peers and group membership |
 | `invites.json` | Pending invite tokens |

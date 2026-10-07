@@ -1,7 +1,7 @@
 //! The sync daemon: main event loop, filesystem-change handling, peer
 //! announcement fanout, remote reconciliation dispatch, and GC triggering.
 
-use crate::commands::{INVITES_FILE, KEY_FILE, PEERS_FILE, acquire_daemon_lock};
+use crate::commands::{DaemonGuard, INVITES_FILE, KEY_FILE, PEERS_FILE};
 use crate::endpoints::{self, AddressBook};
 use crate::group::{GroupState, MemberEntry, MemberStatus};
 use crate::identity::{Identity, NodeId};
@@ -183,21 +183,30 @@ impl RootReports {
     }
 }
 
+pub enum RunMode {
+    Background,
+    Foreground { status: bool },
+}
+
 pub async fn run_sync(
     folder: PathBuf,
     name: Option<String>,
     poll: bool,
     interval_ms: u64,
     announce_interval_secs: u64,
-    status: bool,
+    run_mode: RunMode,
     port: Option<u16>,
 ) -> io::Result<()> {
+    let (status, record_pid) = match run_mode {
+        RunMode::Background => (false, true),
+        RunMode::Foreground { status } => (status, false),
+    };
     fs::create_dir_all(&folder)?;
 
     let state_dir = folder.join(".lil");
     fs::create_dir_all(&state_dir)?;
 
-    let _lock = acquire_daemon_lock(&state_dir)?;
+    let _daemon = DaemonGuard::acquire(&state_dir, record_pid)?;
 
     let identity = Arc::new(Identity::load_or_create(&state_dir.join(KEY_FILE))?);
     let local_id = identity.node_id();

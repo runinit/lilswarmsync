@@ -18,6 +18,44 @@ pub const PEERS_FILE: &str = "peers.json";
 pub const INVITES_FILE: &str = "invites.json";
 pub const PID_FILE: &str = "daemon.pid";
 
+pub struct DaemonGuard {
+    _lock: fs::File,
+    pid_path: Option<std::path::PathBuf>,
+    pid: String,
+}
+
+impl DaemonGuard {
+    pub fn acquire(state_dir: &Path, record_pid: bool) -> io::Result<Self> {
+        fs::create_dir_all(state_dir)?;
+        let lock = acquire_daemon_lock(state_dir)?;
+        let pid = std::process::id().to_string();
+        let pid_path = if record_pid {
+            let path = state_dir.join(PID_FILE);
+            crate::state::write_atomic(&path, pid.as_bytes())?;
+            Some(path)
+        } else {
+            None
+        };
+        Ok(Self {
+            _lock: lock,
+            pid_path,
+            pid,
+        })
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.pid_path
+            && fs::read_to_string(path).is_ok_and(|contents| contents.trim() == self.pid)
+        {
+            // Remove our PID while still holding the lock, before a replacement
+            // daemon can acquire it and publish its own PID.
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub fn create_invite(
     state_dir: &Path,
     expire_secs: u64,
@@ -385,5 +423,44 @@ mod tests {
         );
         drop(first);
         let _third = acquire_daemon_lock(tmp.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_pid_is_created_on_first_start_and_removed_before_unlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("new-folder/.lil");
+        let pid_path = state_dir.join(PID_FILE);
+        let first = DaemonGuard::acquire(&state_dir, true).unwrap();
+        let pid = std::process::id().to_string();
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid);
+        assert!(DaemonGuard::acquire(&state_dir, true).is_err());
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid);
+
+        drop(first);
+        assert!(!pid_path.exists());
+        let replacement = DaemonGuard::acquire(&state_dir, true).unwrap();
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid);
+        drop(replacement);
+        assert!(!pid_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_start_preserves_existing_daemon_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _lock = acquire_daemon_lock(tmp.path()).unwrap();
+        let pid_path = tmp.path().join(PID_FILE);
+        fs::write(&pid_path, "12345").unwrap();
+        assert!(DaemonGuard::acquire(tmp.path(), true).is_err());
+        assert_eq!(fs::read_to_string(pid_path).unwrap(), "12345");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_daemon_does_not_record_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _daemon = DaemonGuard::acquire(tmp.path(), false).unwrap();
+        assert!(!tmp.path().join(PID_FILE).exists());
     }
 }

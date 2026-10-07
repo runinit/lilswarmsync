@@ -23,10 +23,10 @@ mod watcher;
 
 use crate::cli::{Cli, Command};
 use crate::commands::{
-    KEY_FILE, PID_FILE, create_invite, daemonize, dump_state_cmd, join_group, peers_cmd,
-    remove_peer_cmd, status_cmd, stop_cmd,
+    KEY_FILE, create_invite, daemonize, dump_state_cmd, join_group, peers_cmd, remove_peer_cmd,
+    status_cmd, stop_cmd,
 };
-use crate::daemon::run_sync;
+use crate::daemon::{RunMode, run_sync};
 use clap::Parser;
 use std::fs;
 use std::io;
@@ -40,9 +40,6 @@ fn main() {
             eprintln!("daemonize failed: {err}");
             std::process::exit(1);
         }
-        // Write PID after fork so we record the grandchild's PID.
-        let state_dir = log_path.parent().expect("log path has no parent");
-        let _ = fs::write(state_dir.join(PID_FILE), std::process::id().to_string());
         if let Err(err) = logging::init_file_logging(log_path) {
             eprintln!("log init failed: {err}");
             std::process::exit(1);
@@ -123,7 +120,16 @@ async fn run(cli: Cli) -> io::Result<()> {
             if exit {
                 return Ok(());
             }
-            run_sync(folder, name, false, 500, 10, status, port).await?;
+            run_sync(
+                folder,
+                name,
+                false,
+                500,
+                10,
+                RunMode::Foreground { status },
+                port,
+            )
+            .await?;
         }
         Command::Start {
             folder,
@@ -139,7 +145,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                 poll,
                 interval_ms,
                 announce_interval_secs,
-                false,
+                RunMode::Background,
                 port,
             )
             .await?
@@ -159,7 +165,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                 poll,
                 interval_ms,
                 announce_interval_secs,
-                status,
+                RunMode::Foreground { status },
                 port,
             )
             .await?
