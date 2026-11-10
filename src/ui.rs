@@ -4,41 +4,13 @@
 use crate::endpoints::AddressBook;
 use crate::group::{GroupState, MemberStatus};
 use crate::identity::NodeId;
+pub use crate::live::StatusState;
 use crate::message::GossipMessage;
 use crate::state::{Change, FolderState, hex};
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-
-pub struct StatusState {
-    current_sync: StdMutex<Option<NodeId>>,
-}
-
-impl Default for StatusState {
-    fn default() -> Self {
-        Self {
-            current_sync: StdMutex::new(None),
-        }
-    }
-}
-
-impl StatusState {
-    pub fn begin_sync(&self, peer: NodeId) {
-        *self.current_sync.lock().expect("status state poisoned") = Some(peer);
-    }
-
-    pub fn end_sync(&self, peer: NodeId) {
-        let mut current = self.current_sync.lock().expect("status state poisoned");
-        if current.is_some_and(|active| active == peer) {
-            *current = None;
-        }
-    }
-
-    pub fn current_sync(&self) -> Option<NodeId> {
-        *self.current_sync.lock().expect("status state poisoned")
-    }
-}
 
 #[derive(Clone)]
 pub struct StateSnapshot {

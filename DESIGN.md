@@ -224,6 +224,7 @@ All state lives in `<sync-folder>/.lil/`:
 | `entries.bin` | persisted replicated entry index |
 | `lamport` | persisted Lamport clock |
 | `gc-watermark.bin` | persisted tombstone GC watermark |
+| `status.json` | live daemon snapshot for `lilsync status`: current sync, each peer's last announced root and Lamport, last contact and last sync outcome; rewritten on change (checked every second), removed on shutdown, and ignored unless its writer pid is running |
 
 ### `peers.json` Schema
 

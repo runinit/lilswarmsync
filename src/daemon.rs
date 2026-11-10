@@ -5,6 +5,7 @@ use crate::commands::{DaemonGuard, INVITES_FILE, KEY_FILE, PEERS_FILE};
 use crate::endpoints::{self, AddressBook};
 use crate::group::{GroupState, MemberEntry, MemberStatus};
 use crate::identity::{Identity, NodeId};
+use crate::live;
 use crate::message::{GossipMessage, TreeHint};
 use crate::rpc::{self, RpcClient};
 use crate::state::{Change, FolderState, GcWatermark};
@@ -162,6 +163,10 @@ pub struct RootReports {
 }
 
 impl RootReports {
+    pub fn get(&self, origin: &str) -> Option<&RootReport> {
+        self.reports.get(origin)
+    }
+
     pub fn update(&mut self, origin: String, report: RootReport) {
         let apply = self
             .reports
@@ -211,6 +216,9 @@ pub async fn run_sync(
     fs::create_dir_all(&state_dir)?;
 
     let _daemon = DaemonGuard::acquire(&state_dir, record_pid)?;
+    let started_at_ms = live::unix_ms();
+    // A snapshot left by a crashed daemon is ignored by its pid anyway.
+    live::remove_status_file(&state_dir);
 
     let identity = Arc::new(Identity::load_or_create(&state_dir.join(KEY_FILE))?);
     let local_id = identity.node_id();
@@ -316,6 +324,19 @@ pub async fn run_sync(
         let group = group.read().await;
         publish_tracker.mark_peers(&group.members());
     }
+    tokio::spawn(live::writer_loop(
+        shared.clone(),
+        live::DaemonInfo {
+            started_at_ms,
+            port: rpc_port,
+            mode: if poll {
+                format!("poll {}ms", interval_ms.max(50))
+            } else {
+                "fs-events".to_string()
+            },
+            name: name.clone(),
+        },
+    ));
     if status {
         tokio::spawn(status_view_loop(
             Arc::clone(&state),
@@ -351,6 +372,7 @@ pub async fn run_sync(
         tokio::select! {
             _ = &mut shutdown => {
                 tracing::info!("shutdown signal received");
+                live::remove_status_file(&state_dir);
                 return Ok(());
             }
             Some(paths) = fs_rx.recv() => {
@@ -784,6 +806,7 @@ async fn handle_announcement(
         tracing::debug!("ignored announcement from non-member {}", message.origin());
         return Ok(());
     }
+    shared.status.note_seen(peer);
     if let Some(snapshot) =
         merge_remote_gc_watermark(Arc::clone(&shared.state), message_gc_watermark(&message)).await
     {
@@ -1030,9 +1053,11 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
         match sync_result {
             Ok(None) => {}
             Ok(Some(changes)) if changes.is_empty() => {
+                shared.status.record_sync(peer, 0, None);
                 tracing::info!("sync peer={} no changes applied", peer);
             }
             Ok(Some(changes)) => {
+                shared.status.record_sync(peer, changes.len(), None);
                 tracing::info!("sync peer={} applied {} changes", peer, changes.len());
                 let snapshot = {
                     let state = shared.state.read().await;
@@ -1047,6 +1072,7 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
                 .await;
             }
             Err(err) => {
+                shared.status.record_sync(peer, 0, Some(err.to_string()));
                 tracing::warn!("sync peer={} failed: {err}", peer);
             }
         }

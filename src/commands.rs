@@ -3,8 +3,9 @@
 
 use crate::cli::{encode_ticket, parse_join_ticket};
 use crate::endpoints::{self, AddressBook, PeerInfo};
-use crate::group::{GroupState, add_invite, generate_secret, now_ms};
+use crate::group::{GroupState, MemberStatus, add_invite, generate_secret, now_ms};
 use crate::identity::{Identity, NodeId};
+use crate::live;
 use crate::rpc::RpcClient;
 use crate::state::{Entry, EntryKind, hex, load_stored_entries};
 use crate::tree::derive_tree;
@@ -140,78 +141,214 @@ fn existing_state_dir(folder: &Path) -> io::Result<PathBuf> {
 
 pub fn status_cmd(folder: &Path) -> io::Result<()> {
     let state_dir = existing_state_dir(folder)?;
-
-    println!("daemon    {}", daemon_running_status(&state_dir));
-
+    let identity = Identity::load(&state_dir.join(KEY_FILE))?;
+    let node_id = identity.node_id().to_string();
+    let group = GroupState::load(state_dir.join(PEERS_FILE), identity.node_id())?;
+    let addresses = endpoints::load_address_book(&state_dir);
     let entries = load_stored_entries(folder)?;
-    let live = entries
+    let daemon = find_running_daemon(&state_dir);
+    let live = daemon.and_then(|(pid, _)| live::read_status(&state_dir, pid));
+    let now = live::unix_ms();
+
+    match (daemon, &live) {
+        (None, _) => println!("daemon    stopped"),
+        (Some((pid, recorded)), live) => {
+            let mut line = format!("daemon    running   pid {pid}");
+            if !recorded {
+                line.push_str(" (foreground)");
+            }
+            if let Some(live) = live {
+                line.push_str(&format!(
+                    ", up {}, port {}, {}",
+                    live::format_uptime(now.saturating_sub(live.started_at_ms)),
+                    live.port,
+                    live.mode
+                ));
+            }
+            println!("{line}");
+        }
+    }
+
+    let self_name = live.as_ref().and_then(|live| live.name.as_deref());
+    println!(
+        "node      {}{}",
+        short(&node_id),
+        self_name.map(|n| format!("  {n}")).unwrap_or_default()
+    );
+    let live_entries = entries
         .values()
         .filter(|e| e.kind != EntryKind::Tombstone)
         .count();
-    let lamport = read_stored_lamport(&state_dir);
+    let tombstones = entries.len() - live_entries;
+    let lamport = live
+        .as_ref()
+        .map(|live| live.lamport)
+        .unwrap_or_else(|| read_stored_lamport(&state_dir));
     let root = derive_tree(&entries).root_hash;
+    let tombstone_note = if tombstones > 0 {
+        format!(", {tombstones} deleted")
+    } else {
+        String::new()
+    };
     println!(
-        "root      {}  ({live} entries, lamport {lamport})",
+        "root      {}  ({live_entries} entries{tombstone_note}, lamport {lamport})",
         &hex(root)[..16]
     );
+    if let Some(live) = &live {
+        let activity = match &live.syncing {
+            Some(syncing) => format!(
+                "syncing with {} for {}",
+                display_name(&addresses, &syncing.peer),
+                live::format_age(now.saturating_sub(syncing.since_ms))
+            ),
+            None => "idle".to_string(),
+        };
+        println!("activity  {activity}");
+    }
     println!();
 
-    let identity = Identity::load(&state_dir.join(KEY_FILE))?;
-    let node_id = identity.node_id();
-    let group = GroupState::load(state_dir.join(PEERS_FILE), node_id)?;
-    let addresses = endpoints::load_address_book(&state_dir);
-    let members = group.members();
-    let others: Vec<_> = members
-        .iter()
-        .filter(|m| m.id != node_id.to_string())
-        .collect();
-
-    println!("peers");
-    for member in &members {
-        let marker = if member.id == node_id.to_string() {
-            "  [self]"
-        } else {
-            ""
+    let mut rows = Vec::new();
+    for member in group.members() {
+        let name = peer_name(&addresses, &member.id).unwrap_or("-").to_string();
+        let mut row = StatusRow {
+            id: short(&member.id).to_string(),
+            name,
+            state: String::new(),
+            lamport: "-".to_string(),
+            seen: "-".to_string(),
+            last_sync: "-".to_string(),
+            error: None,
         };
-        println!(
-            "  {:8}  {}{}{}",
-            format!("{:?}", member.status),
-            member.id.get(..16).unwrap_or(&member.id),
-            marker,
-            peer_name_suffix(&addresses, &member.id)
-        );
+        let peer_live = live
+            .as_ref()
+            .and_then(|live| live.peers.iter().find(|p| p.id == member.id));
+        if member.id == node_id {
+            if let Some(self_name) = self_name {
+                row.name = self_name.to_string();
+            }
+            row.state = "self".to_string();
+            row.lamport = lamport.to_string();
+        } else if member.status == MemberStatus::Removed {
+            row.state = "removed".to_string();
+        } else if let (Some(live), Some(peer)) = (&live, peer_live) {
+            row.state = live::peer_state(live, peer).to_string();
+            if let Some(report) = &peer.report {
+                row.lamport = report.lamport.to_string();
+            }
+            if let Some(seen) = peer.last_seen_ms {
+                row.seen = format!("{} ago", live::format_age(now.saturating_sub(seen)));
+            }
+            if let Some(outcome) = &peer.last_sync {
+                let age = live::format_age(now.saturating_sub(outcome.at_ms));
+                row.last_sync = match (&outcome.error, outcome.applied) {
+                    (Some(_), _) => format!("{age} ago, failed"),
+                    (None, 1) => format!("{age} ago, 1 change"),
+                    (None, n) => format!("{age} ago, {n} changes"),
+                };
+                row.error = outcome.error.clone();
+            }
+        } else {
+            row.state = "active".to_string();
+        }
+        rows.push(row);
     }
-    if others.is_empty() {
-        println!("  (none)");
+    // Self first, then active peers, then removed ones.
+    rows.sort_by_key(|row| match row.state.as_str() {
+        "self" => 0,
+        "removed" => 2,
+        _ => 1,
+    });
+    print_status_rows(&rows);
+    if rows.len() <= 1 {
+        println!("  (no peers)");
+    }
+    if live.is_none() {
+        println!();
+        println!("live sync details are shown while the daemon is running");
     }
 
     Ok(())
 }
 
-fn peer_name_suffix(addresses: &HashMap<NodeId, PeerInfo>, id: &str) -> String {
+struct StatusRow {
+    id: String,
+    name: String,
+    state: String,
+    lamport: String,
+    seen: String,
+    last_sync: String,
+    error: Option<String>,
+}
+
+fn print_status_rows(rows: &[StatusRow]) {
+    let width = |header: &str, f: fn(&StatusRow) -> &str| {
+        rows.iter()
+            .map(|row| f(row).chars().count())
+            .chain([header.len()])
+            .max()
+            .unwrap_or(0)
+    };
+    let id_w = width("PEER", |r| &r.id);
+    let name_w = width("NAME", |r| &r.name).min(24);
+    let state_w = width("STATE", |r| &r.state);
+    let lamport_w = width("LAMPORT", |r| &r.lamport);
+    let seen_w = width("SEEN", |r| &r.seen);
+    println!(
+        "  {:id_w$}  {:name_w$}  {:state_w$}  {:>lamport_w$}  {:seen_w$}  LAST SYNC",
+        "PEER", "NAME", "STATE", "LAMPORT", "SEEN"
+    );
+    for row in rows {
+        let name: String = row.name.chars().take(name_w).collect();
+        println!(
+            "  {:id_w$}  {:name_w$}  {:state_w$}  {:>lamport_w$}  {:seen_w$}  {}",
+            row.id, name, row.state, row.lamport, row.seen, row.last_sync
+        );
+        if let Some(error) = &row.error {
+            let error: String = error.chars().take(160).collect();
+            println!("  {:id_w$}  error: {error}", "");
+        }
+    }
+}
+
+fn short(id: &str) -> &str {
+    id.get(..16).unwrap_or(id)
+}
+
+fn peer_name<'a>(addresses: &'a HashMap<NodeId, PeerInfo>, id: &str) -> Option<&'a str> {
     id.parse::<NodeId>()
         .ok()
         .and_then(|id| addresses.get(&id))
         .and_then(|info| info.name.as_deref())
         .filter(|name| !name.is_empty())
+}
+
+fn display_name(addresses: &HashMap<NodeId, PeerInfo>, id: &str) -> String {
+    peer_name(addresses, id)
+        .map(str::to_string)
+        .unwrap_or_else(|| short(id).to_string())
+}
+
+fn peer_name_suffix(addresses: &HashMap<NodeId, PeerInfo>, id: &str) -> String {
+    peer_name(addresses, id)
         .map(|name| format!("  {name}"))
         .unwrap_or_default()
 }
 
-fn daemon_running_status(state_dir: &Path) -> String {
-    let pid_path = state_dir.join(PID_FILE);
-    let Some(pid) = fs::read_to_string(&pid_path)
+/// The running daemon's pid and whether it came from `daemon.pid`.
+/// Foreground daemons (`watch`, `join`) do not write `daemon.pid`, so the
+/// pid in their status snapshot is checked as well.
+fn find_running_daemon(state_dir: &Path) -> Option<(i32, bool)> {
+    let alive = |pid: i32| pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
+    let recorded = fs::read_to_string(state_dir.join(PID_FILE))
         .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    else {
-        return "stopped".to_string();
-    };
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    if alive {
-        format!("running   pid {pid}")
-    } else {
-        "stopped   (stale pid file)".to_string()
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    if let Some(pid) = recorded.filter(|pid| alive(*pid)) {
+        return Some((pid, true));
     }
+    let snapshot: live::LiveStatus =
+        serde_json::from_slice(&fs::read(state_dir.join(live::STATUS_FILE)).ok()?).ok()?;
+    let pid = i32::try_from(snapshot.pid).ok()?;
+    alive(pid).then_some((pid, false))
 }
 
 fn read_stored_lamport(state_dir: &Path) -> u64 {
@@ -461,7 +598,10 @@ mod tests {
         let err = status_cmd(&folder).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("not a lilsync folder"), "{err}");
-        assert_eq!(peers_cmd(&folder).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            peers_cmd(&folder).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         assert!(!folder.join(".lil").exists());
 
         let missing = tmp.path().join("typo");

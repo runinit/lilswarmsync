@@ -9,6 +9,7 @@ mod entries;
 mod group;
 mod identity;
 mod ignore;
+mod live;
 mod logging;
 mod message;
 mod protocol;

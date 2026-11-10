@@ -140,6 +140,11 @@ lilsync remove <folder> <id>
 ```
 
 - `start` forks into the background; logs go to `<folder>/.lil/sync.log`.
+- `status` is read-only. With a running daemon it also shows uptime, port,
+  the sync in progress, and per peer: state (`synced`, `syncing`,
+  `out of sync`, or `waiting` for a first root report), the peer's
+  announced Lamport clock, when it was last heard from, and the result of
+  the last sync with it.
 - `watch` runs in the foreground; logs go to the terminal.
 - `--status` (watch only) shows a live colour peer-status view instead of log lines.
 - `--name` sets a human-readable label shared with peers while the daemon runs.
