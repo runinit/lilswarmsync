@@ -661,6 +661,182 @@ mod tests {
         assert!(coordinator.release(hash, &slot).is_none());
     }
 
+    /// One node: its folder, state, membership, and the RPC server serving
+    /// them on a localhost port.
+    struct TestNode {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        id: NodeId,
+        identity: Arc<crate::identity::Identity>,
+        state: Arc<RwLock<FolderState>>,
+        group: Arc<RwLock<crate::group::GroupState>>,
+        port: u16,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestNode {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl TestNode {
+        async fn start(files: &[(String, String)]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            for (path, contents) in files {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+            let state_dir = root.join(".lil");
+            let identity = Arc::new(
+                crate::identity::Identity::load_or_create(&state_dir.join("private.key")).unwrap(),
+            );
+            let id = identity.node_id();
+            let state = Arc::new(RwLock::new(
+                FolderState::new(root.clone(), id.to_string()).unwrap(),
+            ));
+            let group = Arc::new(RwLock::new(
+                crate::group::GroupState::load_or_init(state_dir.join("peers.json"), id).unwrap(),
+            ));
+            let (events, _) = tokio::sync::mpsc::unbounded_channel();
+            let (port, server) = crate::rpc::spawn_server(
+                Arc::clone(&identity),
+                Arc::clone(&state),
+                Arc::clone(&group),
+                state_dir.join("invites.json"),
+                events,
+                0,
+            )
+            .await
+            .unwrap();
+            Self {
+                _dir: dir,
+                root,
+                id,
+                identity,
+                state,
+                group,
+                port,
+                server,
+            }
+        }
+
+        async fn trust(&self, other: &TestNode) {
+            self.group.write().await.add_active_peer(other.id).unwrap();
+        }
+
+        async fn client_for(&self, server: &TestNode) -> RpcClient {
+            let book = crate::endpoints::new_address_book();
+            book.write().await.insert(
+                server.id,
+                crate::endpoints::PeerInfo {
+                    endpoints: vec![format!("127.0.0.1:{}", server.port)],
+                    name: None,
+                },
+            );
+            RpcClient::new(Arc::clone(&self.identity), book)
+        }
+
+        /// Pull `from`'s state into this node over a real connection.
+        async fn pull(&self, rpc: &RpcClient, from: &TestNode) -> Vec<Change> {
+            reconcile_with_peer(
+                rpc.clone(),
+                Arc::clone(&self.state),
+                DownloadCoordinator::default(),
+                from.id,
+            )
+            .await
+            .unwrap()
+        }
+
+        fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.root.join(path)).unwrap()
+        }
+
+        async fn rescan(&self) {
+            self.state.write().await.rescan().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_nodes_sync_over_tcp() {
+        let files: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("docs/file-{i:02}.txt"), format!("contents {i}")))
+            .collect();
+        let a = TestNode::start(&files).await;
+        let b = TestNode::start(&[]).await;
+        let rpc = b.client_for(&a).await;
+
+        // A refuses a peer that is not in its ledger.
+        let err = rpc.get_root(a.id).await.unwrap_err();
+        assert!(err.to_string().contains("not a group member"), "{err}");
+
+        a.trust(&b).await;
+        b.trust(&a).await;
+
+        // Initial sync: 20 objects over the pooled connections.
+        b.pull(&rpc, &a).await;
+        for (path, contents) in &files {
+            assert_eq!(&b.read(path), contents);
+        }
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+
+        // A edits a file that B has also edited locally, before B's watcher
+        // reported it: A's version lands, B's edit survives as a copy.
+        std::fs::write(a.root.join("docs/file-00.txt"), "edited on A").unwrap();
+        a.rescan().await;
+        std::fs::write(b.root.join("docs/file-00.txt"), "edited on B").unwrap();
+        b.pull(&rpc, &a).await;
+        assert_eq!(b.read("docs/file-00.txt"), "edited on A");
+        let copies: Vec<_> = std::fs::read_dir(b.root.join("docs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("file-00.conflict-"))
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(b.read(&format!("docs/{}", copies[0])), "edited on B");
+
+        // A deletes the directory while B keeps an ignored file in it.
+        std::fs::write(b.root.join(".nolil"), "*.log\n").unwrap();
+        std::fs::write(b.root.join("docs/debug.log"), "local only").unwrap();
+        b.rescan().await;
+        std::fs::remove_dir_all(a.root.join("docs")).unwrap();
+        a.rescan().await;
+        b.pull(&rpc, &a).await;
+        assert!(!b.root.join("docs/file-05.txt").exists());
+        assert_eq!(b.read("docs/debug.log"), "local only");
+
+        // The pooled connection is still in sync after all of the above.
+        let (root, _, _) = rpc.get_root(a.id).await.unwrap();
+        assert_eq!(root, a.state.read().await.root_hash());
+    }
+
+    #[tokio::test]
+    async fn server_rejects_oversized_requests_from_non_members() {
+        let a = TestNode::start(&[]).await;
+        let b = TestNode::start(&[]).await;
+        let rpc = b.client_for(&a).await;
+        // A non-member announcing a large payload is cut off before the
+        // server reads it, rather than answered.
+        let message = crate::message::GossipMessage::Peers {
+            origin: b.id.to_string(),
+            members: (0..200)
+                .map(|i| crate::group::MemberEntry {
+                    id: format!("{i:064}"),
+                    status: crate::group::MemberStatus::Active,
+                    lamport: i,
+                })
+                .collect(),
+        };
+        let err = rpc.announce(a.id, message).await.unwrap_err();
+        assert!(!err.to_string().contains("not a group member"), "{err}");
+    }
+
     fn test_entry(path: &str, lamport: u64) -> crate::state::Entry {
         crate::state::Entry {
             path: path.to_string(),
