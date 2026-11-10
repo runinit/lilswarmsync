@@ -261,7 +261,7 @@ pub fn remove_peer_cmd(state_dir: &Path, target: &str) -> io::Result<()> {
     match group.remove_peer(target)? {
         Some(id) => {
             println!("removed {id}");
-            println!("restart the daemon to broadcast the removal to other peers");
+            println!("a running daemon applies and broadcasts the removal within a few seconds");
         }
         None => {
             eprintln!("no peer found matching {target:?}");

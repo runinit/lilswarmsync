@@ -37,6 +37,9 @@ pub struct GroupState {
     path: PathBuf,
     local_id: String,
     members: BTreeMap<String, MemberEntry>,
+    /// Identity of `peers.json` as last read or written by us, so
+    /// `reload_if_changed` can cheaply skip unchanged files.
+    disk_stamp: Option<FileStamp>,
 }
 
 #[derive(Debug)]
@@ -49,22 +52,11 @@ pub struct MemberMerge {
 impl GroupState {
     pub fn load_or_init(path: PathBuf, local_id: NodeId) -> io::Result<Self> {
         let local_id = local_id.to_string();
-        let loaded = match fs::read_to_string(&path) {
-            Ok(contents) => Some(serde_json::from_str::<PeersFile>(&contents).map_err(|err| {
-                io::Error::other(format!("invalid peers file {}: {err}", path.display()))
-            })?),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
-
-        let mut members: BTreeMap<String, MemberEntry> = loaded
-            .map(|file| {
-                file.members
-                    .into_iter()
-                    .map(|entry| (entry.id.clone(), entry))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let _lock = lock_sibling(&path)?;
+        let mut members: BTreeMap<String, MemberEntry> = load_peers_file(&path)?
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect();
 
         if !members.contains_key(&local_id) {
             let lamport = next_lamport(&members);
@@ -78,17 +70,26 @@ impl GroupState {
             );
         }
 
-        let state = Self {
+        let mut state = Self {
             path,
             local_id,
             members,
+            disk_stamp: None,
         };
-        state.persist()?;
+        state.write_locked()?;
         Ok(state)
     }
 
+    /// Merge a ledger received when joining into `path` (newest entry per
+    /// member wins), creating the file if needed.
     pub fn replace(path: &Path, members: Vec<MemberEntry>) -> io::Result<()> {
-        save_peers_file(path, members)
+        let _lock = lock_sibling(path)?;
+        let mut merged: BTreeMap<String, MemberEntry> = load_peers_file(path)?
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect();
+        merge_into(&mut merged, members, "");
+        save_peers_file(path, merged.into_values().collect())
     }
 
     pub fn members(&self) -> Vec<MemberEntry> {
@@ -169,28 +170,7 @@ impl GroupState {
     }
 
     pub fn merge_members(&mut self, incoming: Vec<MemberEntry>) -> io::Result<MemberMerge> {
-        let mut changed = false;
-        let mut removed_self = false;
-
-        for entry in incoming {
-            if entry.id.parse::<NodeId>().is_err() {
-                tracing::warn!("ignoring member entry with invalid id");
-                continue;
-            }
-            let apply = self
-                .members
-                .get(&entry.id)
-                .is_none_or(|local| entry.lamport > local.lamport);
-            if !apply {
-                continue;
-            }
-            if entry.id == self.local_id && entry.status == MemberStatus::Removed {
-                removed_self = true;
-            }
-            self.members.insert(entry.id.clone(), entry);
-            changed = true;
-        }
-
+        let (changed, removed_self) = merge_into(&mut self.members, incoming, &self.local_id);
         if changed {
             self.persist()?;
         }
@@ -202,9 +182,106 @@ impl GroupState {
         })
     }
 
-    fn persist(&self) -> io::Result<()> {
-        save_peers_file(&self.path, self.members())
+    /// Pick up changes another process (the `remove` or `invite` CLI)
+    /// wrote to `peers.json`. Cheap when the file is unchanged.
+    pub fn reload_if_changed(&mut self) -> io::Result<MemberMerge> {
+        if file_stamp(&self.path) == self.disk_stamp {
+            return Ok(MemberMerge {
+                changed: false,
+                removed_self: false,
+                active_peers: self.active_peers(),
+            });
+        }
+        let _lock = lock_sibling(&self.path)?;
+        let on_disk = load_peers_file(&self.path)?;
+        let (changed, removed_self) = merge_into(&mut self.members, on_disk, &self.local_id);
+        // Write back too: the disk copy may lack entries only we hold.
+        self.write_locked()?;
+        Ok(MemberMerge {
+            changed,
+            removed_self,
+            active_peers: self.active_peers(),
+        })
     }
+
+    /// Save the ledger without losing entries another process saved since
+    /// we last read it: merge the file in under the lock, then write.
+    fn persist(&mut self) -> io::Result<()> {
+        let _lock = lock_sibling(&self.path)?;
+        let on_disk = load_peers_file(&self.path)?;
+        merge_into(&mut self.members, on_disk, &self.local_id);
+        self.write_locked()
+    }
+
+    /// Write the ledger; the caller holds the `peers.lock` lock.
+    fn write_locked(&mut self) -> io::Result<()> {
+        save_peers_file(&self.path, self.members())?;
+        self.disk_stamp = file_stamp(&self.path);
+        Ok(())
+    }
+}
+
+/// Whether `incoming` replaces `local` for the same member. The newer
+/// Lamport value wins; on a tie, removal wins, so two nodes that changed
+/// the same member concurrently still converge on one status.
+fn supersedes(incoming: &MemberEntry, local: &MemberEntry) -> bool {
+    incoming.lamport > local.lamport
+        || (incoming.lamport == local.lamport
+            && incoming.status == MemberStatus::Removed
+            && local.status == MemberStatus::Active)
+}
+
+/// Merge `incoming` into `members`, returning (changed, removed_self).
+fn merge_into(
+    members: &mut BTreeMap<String, MemberEntry>,
+    incoming: Vec<MemberEntry>,
+    local_id: &str,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut removed_self = false;
+    for entry in incoming {
+        if entry.id.parse::<NodeId>().is_err() {
+            tracing::warn!("ignoring member entry with invalid id");
+            continue;
+        }
+        if !members
+            .get(&entry.id)
+            .is_none_or(|local| supersedes(&entry, local))
+        {
+            continue;
+        }
+        if entry.id == local_id && entry.status == MemberStatus::Removed {
+            removed_self = true;
+        }
+        members.insert(entry.id.clone(), entry);
+        changed = true;
+    }
+    (changed, removed_self)
+}
+
+fn load_peers_file(path: &Path) -> io::Result<Vec<MemberEntry>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => serde_json::from_str::<PeersFile>(&contents)
+            .map(|file| file.members)
+            .map_err(|err| {
+                io::Error::other(format!("invalid peers file {}: {err}", path.display()))
+            }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// (inode, size, mtime). Every atomic save creates a new inode, so a
+/// rewrite is detected even within one mtime tick.
+type FileStamp = (u64, u64, SystemTime);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((inode, metadata.len(), metadata.modified().ok()?))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -214,7 +291,7 @@ struct PendingInvite {
 }
 
 pub fn add_invite(path: &Path, secret: &str, expires_at_ms: u64) -> io::Result<()> {
-    let _lock = lock_invites(path)?;
+    let _lock = lock_sibling(path)?;
     let mut invites = load_invites(path)?;
     let now = now_ms()?;
     invites.retain(|invite| invite.expires_at_ms > now);
@@ -226,7 +303,7 @@ pub fn add_invite(path: &Path, secret: &str, expires_at_ms: u64) -> io::Result<(
 }
 
 pub fn consume_invite(path: &Path, secret: &str) -> io::Result<bool> {
-    let _lock = lock_invites(path)?;
+    let _lock = lock_sibling(path)?;
     let mut invites = load_invites(path)?;
     let original_len = invites.len();
     let now = now_ms()?;
@@ -253,12 +330,14 @@ pub fn consume_invite(path: &Path, secret: &str) -> io::Result<bool> {
     Ok(found)
 }
 
-fn lock_invites(path: &Path) -> io::Result<fs::File> {
+/// Take the interprocess lock guarding read-modify-write cycles on `path`
+/// (`invites.json` -> `invites.lock`, `peers.json` -> `peers.lock`).
+fn lock_sibling(path: &Path) -> io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    // Lock a stable sibling, not invites.json itself: atomic saves replace
-    // that file's inode. Both the daemon and invitation CLI use this lock.
+    // Lock a stable sibling, not the file itself: atomic saves replace
+    // that file's inode. Both the daemon and the CLI use this lock.
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -474,6 +553,60 @@ mod tests {
             .unwrap();
         assert!(!update.changed);
         assert_eq!(update.active_peers, vec![peer]);
+    }
+
+    #[test]
+    fn equal_lamport_conflict_converges_on_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer = node(2).to_string();
+        let entry = |status| MemberEntry {
+            id: peer.clone(),
+            status,
+            lamport: 7,
+        };
+        let mut a = GroupState::load_or_init(tmp.path().join("a.json"), node(1)).unwrap();
+        let mut b = GroupState::load_or_init(tmp.path().join("b.json"), node(3)).unwrap();
+        a.merge_members(vec![entry(MemberStatus::Active)]).unwrap();
+        b.merge_members(vec![entry(MemberStatus::Removed)]).unwrap();
+
+        // Exchange ledgers both ways: both must settle on the same status.
+        a.merge_members(b.members()).unwrap();
+        b.merge_members(a.members()).unwrap();
+        assert!(!a.is_active_member(&node(2)));
+        assert!(!b.is_active_member(&node(2)));
+    }
+
+    #[test]
+    fn cli_removal_survives_daemon_write_and_is_reloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("peers.json");
+        let mut daemon = GroupState::load_or_init(path.clone(), node(1)).unwrap();
+        daemon.add_active_peer(node(2)).unwrap();
+        daemon.add_active_peer(node(3)).unwrap();
+
+        // `lilsync remove` runs in another process while the daemon is up.
+        let mut cli = GroupState::load_or_init(path.clone(), node(1)).unwrap();
+        cli.remove_peer(&node(2).to_string()).unwrap();
+
+        // The daemon then saves an unrelated change from its stale copy.
+        daemon.add_active_peer(node(4)).unwrap();
+        let on_disk = GroupState::load_or_init(path.clone(), node(1)).unwrap();
+        assert!(
+            !on_disk.is_active_member(&node(2)),
+            "removal was overwritten"
+        );
+        assert!(on_disk.is_active_member(&node(4)));
+
+        // And the daemon itself has picked the removal up.
+        assert!(!daemon.is_active_member(&node(2)));
+
+        // A later CLI edit is found by the periodic reload.
+        let mut cli = GroupState::load_or_init(path, node(1)).unwrap();
+        cli.remove_peer(&node(3).to_string()).unwrap();
+        let update = daemon.reload_if_changed().unwrap();
+        assert!(update.changed);
+        assert!(!daemon.is_active_member(&node(3)));
+        assert!(!daemon.reload_if_changed().unwrap().changed);
     }
 
     #[test]

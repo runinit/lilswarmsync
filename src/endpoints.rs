@@ -21,6 +21,9 @@ pub const PORT_FILE: &str = "port";
 /// address book without bound.
 pub const MAX_ENDPOINTS_PER_PEER: usize = 8;
 
+/// Peer names are display-only labels chosen by the peer.
+const MAX_PEER_NAME_CHARS: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     /// Candidate `host:port` endpoints, most recently confirmed first.
@@ -55,8 +58,23 @@ pub fn load_address_book(state_dir: &Path) -> HashMap<NodeId, PeerInfo> {
     };
     parsed
         .into_iter()
-        .filter_map(|(id, info)| Some((id.parse::<NodeId>().ok()?, info)))
+        .filter_map(|(id, mut info)| {
+            info.name = sanitize_peer_name(info.name);
+            Some((id.parse::<NodeId>().ok()?, info))
+        })
         .collect()
+}
+
+/// Make a peer-supplied name safe to print: drop control characters
+/// (terminal escape sequences included), trim, and cap the length.
+pub fn sanitize_peer_name(name: Option<String>) -> Option<String> {
+    let cleaned: String = name?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PEER_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
 pub fn save_address_book(state_dir: &Path, book: &HashMap<NodeId, PeerInfo>) -> io::Result<()> {
@@ -65,10 +83,7 @@ pub fn save_address_book(state_dir: &Path, book: &HashMap<NodeId, PeerInfo>) -> 
         .map(|(id, info)| (id.to_string(), info))
         .collect();
     let json = serde_json::to_string_pretty(&by_id).map_err(io::Error::other)?;
-    let path = state_dir.join(ENDPOINTS_FILE);
-    let tmp = state_dir.join(format!("{ENDPOINTS_FILE}.tmp"));
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)
+    crate::state::write_atomic(&state_dir.join(ENDPOINTS_FILE), json.as_bytes())
 }
 
 pub fn load_port(state_dir: &Path) -> Option<u16> {
@@ -80,7 +95,7 @@ pub fn load_port(state_dir: &Path) -> Option<u16> {
 }
 
 pub fn save_port(state_dir: &Path, port: u16) -> io::Result<()> {
-    fs::write(state_dir.join(PORT_FILE), port.to_string())
+    crate::state::write_atomic(&state_dir.join(PORT_FILE), port.to_string().as_bytes())
 }
 
 /// `host:port` endpoints for every usable local interface address, IPv4
@@ -128,6 +143,7 @@ pub async fn merge_peer_endpoints(
     advertised: &[String],
     name: Option<String>,
 ) -> bool {
+    let name = sanitize_peer_name(name);
     let mut merged: Vec<String> = Vec::new();
     for endpoint in observed.iter().chain(advertised.iter()) {
         if !merged.contains(endpoint) && merged.len() < MAX_ENDPOINTS_PER_PEER {
@@ -170,7 +186,10 @@ mod tests {
         book.insert(
             id,
             PeerInfo {
-                endpoints: vec!["100.64.1.2:7420".to_string(), "192.168.1.9:7420".to_string()],
+                endpoints: vec![
+                    "100.64.1.2:7420".to_string(),
+                    "192.168.1.9:7420".to_string(),
+                ],
                 name: Some("laptop".to_string()),
             },
         );
@@ -221,11 +240,27 @@ mod tests {
     }
 
     #[test]
+    fn peer_names_are_sanitized() {
+        assert_eq!(
+            sanitize_peer_name(Some("\u{1b}[2Jlaptop\n".to_string())).as_deref(),
+            Some("[2Jlaptop")
+        );
+        assert_eq!(sanitize_peer_name(Some(" \t ".to_string())), None);
+        assert_eq!(
+            sanitize_peer_name(Some("x".repeat(500))).map(|n| n.chars().count()),
+            Some(MAX_PEER_NAME_CHARS)
+        );
+    }
+
+    #[test]
     fn format_endpoint_brackets_ipv6() {
         assert_eq!(
             format_endpoint("2001:db8::1".parse().unwrap(), 7420),
             "[2001:db8::1]:7420"
         );
-        assert_eq!(format_endpoint("10.0.0.1".parse().unwrap(), 80), "10.0.0.1:80");
+        assert_eq!(
+            format_endpoint("10.0.0.1".parse().unwrap(), 80),
+            "10.0.0.1:80"
+        );
     }
 }
