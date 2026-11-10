@@ -12,9 +12,7 @@ use crate::entries::{
     placeholder_version, same_observed_state, tombstone_entry, validate_symlink_target,
 };
 use crate::ignore::{IGNORE_FILE_NAME, STATE_DIR, load_ignore_patterns, should_ignore};
-use crate::scan::{
-    mode, normalize_event_path, relative_path, scan_dir, scan_folder,
-};
+use crate::scan::{mode, normalize_event_path, relative_path, scan_dir, scan_folder};
 use crate::tree::{
     TreeSnapshot, derive_live_tree, derive_tree, normalize_prefix, update_tree_snapshot,
 };
@@ -48,7 +46,7 @@ impl LegacyEntry {
     }
 }
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug)]
 pub struct FolderState {
@@ -57,9 +55,52 @@ pub struct FolderState {
     lamport: u64,
     gc_watermark: GcWatermark,
     entries: BTreeMap<String, Entry>,
+    /// Content hash -> paths of live file entries with that content, so
+    /// `GetObject` does not scan the whole index per request.
+    objects: HashMap<[u8; 32], BTreeSet<String>>,
     tree: TreeSnapshot,
     live_tree: TreeSnapshot,
     scan_cache: crate::scan::ScanCache,
+}
+
+/// The filesystem-reading half of a scan, detached from `FolderState` so it
+/// can run (hashing files, waiting for them to stop changing) without
+/// holding the state lock. Obtain one with `FolderState::take_scan_job`,
+/// run `observe_full` or `observe_paths`, then hand both back to
+/// `FolderState::finish_scan`.
+pub(crate) struct ScanJob {
+    root: PathBuf,
+    cache: crate::scan::ScanCache,
+}
+
+/// What a `ScanJob` saw on disk; applied to the index by `finish_scan`.
+pub(crate) enum ScanObservation {
+    Full {
+        ignore_patterns: Vec<crate::ignore::IgnorePattern>,
+        live: crate::scan::ScanResult,
+    },
+    Paths(Vec<(String, PathObservation)>),
+}
+
+pub(crate) enum PathObservation {
+    /// Ignored, unsupported, or still changing: leave the index alone.
+    Skip,
+    Missing,
+    Entry(Entry),
+    Dir {
+        entry: Entry,
+        children: BTreeMap<String, Entry>,
+    },
+}
+
+/// Whether a remote entry's parent directories are usable on disk.
+enum ParentState {
+    /// Every ancestor exists and is a real directory.
+    Ready,
+    /// Some ancestor does not exist yet (and nothing below it can).
+    Missing,
+    /// Some ancestor is a file, symlink or other non-directory.
+    Blocked,
 }
 
 impl FolderState {
@@ -90,11 +131,13 @@ impl FolderState {
             origin,
             lamport: saved_lamport.max(max_entry_lamport).max(own_watermark),
             gc_watermark,
+            objects: HashMap::new(),
             entries: saved_entries,
             tree: TreeSnapshot::empty(),
             live_tree: TreeSnapshot::empty(),
             scan_cache,
         };
+        state.rebuild_objects();
         if state.prune_tombstones_covered_by_watermark() > 0 {
             state.save_entries();
         }
@@ -150,13 +193,53 @@ impl FolderState {
     }
 
     pub fn object_file(&self, content_hash: [u8; 32]) -> Option<(PathBuf, u64)> {
-        self.entries.values().find_map(|entry| {
-            if entry.kind == EntryKind::File && entry.content_hash == Some(content_hash) {
-                Some((self.root.join(&entry.path), entry.size))
-            } else {
-                None
+        let path = self.objects.get(&content_hash)?.iter().next()?;
+        let entry = self.entries.get(path)?;
+        Some((self.root.join(&entry.path), entry.size))
+    }
+
+    /// Insert or replace an index entry, keeping the object index in step.
+    /// Every mutation of `entries` must go through this or `remove_entry`.
+    fn set_entry(&mut self, path: String, entry: Entry) -> Option<Entry> {
+        if let Some(hash) = file_content_hash(&entry) {
+            self.objects.entry(hash).or_default().insert(path.clone());
+        }
+        let old = self.entries.insert(path.clone(), entry);
+        if let Some(old) = &old {
+            self.forget_object(&path, old);
+        }
+        old
+    }
+
+    fn remove_entry(&mut self, path: &str) -> Option<Entry> {
+        let old = self.entries.remove(path)?;
+        self.forget_object(path, &old);
+        Some(old)
+    }
+
+    fn forget_object(&mut self, path: &str, old: &Entry) {
+        let Some(hash) = file_content_hash(old) else {
+            return;
+        };
+        // The replacement may carry the same content; keep it in that case.
+        if self.entries.get(path).and_then(file_content_hash) == Some(hash) {
+            return;
+        }
+        if let Some(paths) = self.objects.get_mut(&hash) {
+            paths.remove(path);
+            if paths.is_empty() {
+                self.objects.remove(&hash);
             }
-        })
+        }
+    }
+
+    fn rebuild_objects(&mut self) {
+        self.objects.clear();
+        for (path, entry) in &self.entries {
+            if let Some(hash) = file_content_hash(entry) {
+                self.objects.entry(hash).or_default().insert(path.clone());
+            }
+        }
     }
 
     pub fn should_accept_remote(&self, remote: &Entry) -> bool {
@@ -171,10 +254,34 @@ impl FolderState {
         if remote.kind == EntryKind::Tombstone && self.is_version_gced(&remote.version) {
             return false;
         }
+        // A live entry cannot sit below a path this node holds as a live
+        // file or symlink: the peer's parent directory lost (or has not yet
+        // won) against ours. Accepting it would write through our symlink or
+        // fail on our file. Once the peer adopts our version it tombstones
+        // the child, and that tombstone is accepted.
+        if remote.kind != EntryKind::Tombstone && self.has_non_dir_ancestor(&remote.path) {
+            return false;
+        }
         self.entries
             .get(&remote.path)
             .map(|local| remote.version > local.version)
             .unwrap_or(true)
+    }
+
+    fn has_non_dir_ancestor(&self, path: &str) -> bool {
+        let mut end = 0;
+        while let Some(offset) = path[end..].find('/') {
+            end += offset;
+            if self
+                .entries
+                .get(&path[..end])
+                .is_some_and(|e| matches!(e.kind, EntryKind::File | EntryKind::Symlink))
+            {
+                return true;
+            }
+            end += 1;
+        }
+        false
     }
 
     pub fn tmp_recv_path(&self, entry: &Entry) -> PathBuf {
@@ -261,30 +368,49 @@ impl FolderState {
             return Ok(Vec::new());
         }
 
-        match remote.kind {
-            EntryKind::File => {
-                let tmp = object_tmp_path.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("missing tmp path for file {}", remote.path),
-                    )
-                })?;
-                self.install_remote_file(&remote, tmp)?;
+        if remote.kind == EntryKind::File && object_tmp_path.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("missing tmp path for file {}", remote.path),
+            ));
+        }
+
+        let parent = self.parent_state(&remote.path)?;
+        if remote.kind == EntryKind::Tombstone {
+            // With a missing or non-directory parent there is nothing of
+            // ours at this path to delete; record the tombstone regardless.
+            if matches!(parent, ParentState::Ready) {
+                self.remove_for_tombstone(&remote.path)?;
             }
-            EntryKind::Dir => {
-                self.install_remote_dir(&remote)?;
+        } else {
+            if matches!(parent, ParentState::Blocked) {
+                // Never create or write through a symlink or file on disk.
+                // The blocking path is unindexed or unscanned; the next scan
+                // records it and the versions settle normally.
+                tracing::warn!(
+                    "skipping remote {} {}: a parent path is not a directory",
+                    remote.kind.as_str(),
+                    remote.path
+                );
+                if let Some(tmp) = object_tmp_path {
+                    let _ = fs::remove_file(tmp);
+                }
+                return Ok(Vec::new());
             }
-            EntryKind::Symlink => {
-                self.install_remote_symlink(&remote)?;
-            }
-            EntryKind::Tombstone => {
-                remove_path_if_exists(&self.root.join(&remote.path))?;
+            self.create_parent_dirs(&remote.path)?;
+            match remote.kind {
+                EntryKind::File => {
+                    self.install_remote_file(&remote, object_tmp_path.expect("checked above"))?;
+                }
+                EntryKind::Dir => self.install_remote_dir(&remote)?,
+                EntryKind::Symlink => self.install_remote_symlink(&remote)?,
+                EntryKind::Tombstone => unreachable!("handled above"),
             }
         }
 
         let path = remote.path.clone();
         self.lamport = self.lamport.max(remote.version.lamport);
-        let old = self.entries.insert(path.clone(), remote.clone());
+        let old = self.set_entry(path.clone(), remote.clone());
 
         let mut extra_changes = Vec::new();
         if remote.kind != EntryKind::Dir {
@@ -305,10 +431,8 @@ impl FolderState {
 
     fn install_remote_file(&self, remote: &Entry, tmp_path: &Path) -> io::Result<()> {
         let dest = self.root.join(&remote.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        remove_path_if_exists(&dest)?;
+        // A synced regular file is replaced atomically by the rename.
+        self.clear_for_install(&remote.path, true)?;
         fs::rename(tmp_path, &dest)?;
 
         #[cfg(unix)]
@@ -322,7 +446,15 @@ impl FolderState {
 
     fn install_remote_dir(&self, remote: &Entry) -> io::Result<()> {
         let dest = self.root.join(&remote.path);
-        install_remote_dir(&dest)?;
+        match fs::symlink_metadata(&dest) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                self.clear_for_install(&remote.path, false)?;
+                fs::create_dir(&dest)?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&dest)?,
+            Err(err) => return Err(err),
+        }
         set_mode(&dest, sanitize_remote_mode(remote.mode))
     }
 
@@ -335,176 +467,293 @@ impl FolderState {
             )
         })?;
         validate_symlink_target(target)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        remove_path_if_exists(&dest)?;
+        self.clear_for_install(&remote.path, false)?;
         create_symlink(target, &dest)
     }
 
-    pub fn rescan(&mut self) -> io::Result<Vec<Change>> {
-        let ignore_patterns = load_ignore_patterns(&self.root)?;
-        let live = scan_folder(&self.root, &mut self.scan_cache)?;
-        let mut changes = Vec::new();
-        let mut seen = live.unstable;
-
-        for (path, live_entry) in live.entries {
-            seen.insert(path.clone());
-            self.update_entry(&path, live_entry, &mut changes);
+    /// Check each ancestor of `relative` on disk, without following links.
+    fn parent_state(&self, relative: &str) -> io::Result<ParentState> {
+        let mut current = self.root.clone();
+        let mut components: Vec<&str> = relative.split('/').collect();
+        components.pop();
+        for component in components {
+            current.push(component);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Ok(ParentState::Blocked),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(ParentState::Missing);
+                }
+                Err(err) => return Err(err),
+            }
         }
+        Ok(ParentState::Ready)
+    }
 
-        self.scan_cache.retain_paths(&seen);
-        self.scan_cache.save(&self.root.join(STATE_DIR));
+    /// `create_dir_all` for `relative`'s parents that refuses to traverse
+    /// anything but real directories.
+    fn create_parent_dirs(&self, relative: &str) -> io::Result<()> {
+        let mut current = self.root.clone();
+        let mut components: Vec<&str> = relative.split('/').collect();
+        components.pop();
+        for component in components {
+            current.push(component);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.is_dir() => continue,
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "{} is not a directory",
+                        current.display()
+                    )));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            match fs::create_dir(&current) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if !fs::symlink_metadata(&current)?.is_dir() {
+                        return Err(io::Error::other(format!(
+                            "{} is not a directory",
+                            current.display()
+                        )));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
 
-        let old_paths: Vec<String> = self.entries.keys().cloned().collect();
-        for path in old_paths {
-            if seen.contains(&path) {
-                continue;
+    /// Whether what is on disk at `relative` is exactly what the index
+    /// records, i.e. deleting or replacing it loses nothing that has not
+    /// been synced. Untracked, ignored, or locally modified paths are not.
+    fn disk_matches_index(
+        &self,
+        relative: &str,
+        abs: &Path,
+        metadata: &fs::Metadata,
+    ) -> io::Result<bool> {
+        let Some(indexed) = self.entries.get(relative) else {
+            return Ok(false);
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            let target = fs::read_link(abs)?;
+            return Ok(indexed.kind == EntryKind::Symlink
+                && indexed.symlink_target.as_deref().map(Path::new) == Some(target.as_path()));
+        }
+        if file_type.is_dir() {
+            return Ok(indexed.kind == EntryKind::Dir);
+        }
+        if !file_type.is_file() || indexed.kind != EntryKind::File || indexed.size != metadata.len()
+        {
+            return Ok(false);
+        }
+        let hash = match self.scan_cache.lookup(relative, metadata) {
+            Some(hash) => hash,
+            None => crate::scan::hash_file(abs)?,
+        };
+        Ok(indexed.content_hash == Some(hash))
+    }
+
+    /// Make `relative` free for a remote entry to be installed, without
+    /// losing local data: synced content is deleted, anything else (local
+    /// edits not yet scanned, untracked or ignored files) is renamed aside
+    /// to a conflict copy, which the next scan picks up and syncs. With
+    /// `keep_synced_file`, a synced regular file is left for the caller to
+    /// replace atomically by rename.
+    fn clear_for_install(&self, relative: &str, keep_synced_file: bool) -> io::Result<()> {
+        let abs = self.root.join(relative);
+        let metadata = match fs::symlink_metadata(&abs) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if metadata.is_dir() {
+            if !self.prune_indexed_tree(relative, &abs)? {
+                move_aside_as_conflict(&abs)?;
             }
-            if should_ignore(&path, &ignore_patterns) {
-                continue;
+            return Ok(());
+        }
+        if self.disk_matches_index(relative, &abs, &metadata)? {
+            if keep_synced_file && metadata.is_file() {
+                return Ok(());
             }
-            let Some(old) = self.entries.get(&path).cloned() else {
+            return fs::remove_file(&abs);
+        }
+        move_aside_as_conflict(&abs).map(|_| ())
+    }
+
+    /// Apply a remote deletion of `relative`, deleting only what the index
+    /// proves is synced. A locally modified file is kept in place (the edit
+    /// wins over the delete: the next scan records it as a new version);
+    /// a directory keeps any untracked or ignored contents.
+    fn remove_for_tombstone(&self, relative: &str) -> io::Result<()> {
+        let abs = self.root.join(relative);
+        let metadata = match fs::symlink_metadata(&abs) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if metadata.is_dir() {
+            self.prune_indexed_tree(relative, &abs)?;
+        } else if self.disk_matches_index(relative, &abs, &metadata)? {
+            fs::remove_file(&abs)?;
+        } else {
+            tracing::warn!("remote deleted {relative}, keeping unsynced local changes");
+        }
+        Ok(())
+    }
+
+    /// Delete the synced contents of directory `abs`, bottom-up, and the
+    /// directory itself once empty. Returns whether the directory is gone.
+    fn prune_indexed_tree(&self, relative: &str, abs: &Path) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(abs)?.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                set_mode(abs, Some(mode | 0o700))?;
+            }
+        }
+        let mut empty = true;
+        for child in fs::read_dir(abs)? {
+            let child = child?;
+            let child_abs = child.path();
+            let Some(name) = child.file_name().to_str().map(str::to_string) else {
+                empty = false;
                 continue;
             };
-            if old.kind == EntryKind::Tombstone {
-                continue;
+            let child_relative = format!("{relative}/{name}");
+            let metadata = fs::symlink_metadata(&child_abs)?;
+            if metadata.is_dir() {
+                if !self.prune_indexed_tree(&child_relative, &child_abs)? {
+                    empty = false;
+                }
+            } else if self.disk_matches_index(&child_relative, &child_abs, &metadata)? {
+                fs::remove_file(&child_abs)?;
+            } else {
+                tracing::warn!("keeping unsynced {child_relative} in remotely deleted directory");
+                empty = false;
             }
-            let version = self.next_version();
-            let new = tombstone_entry(&path, &old, version);
-            self.entries.insert(path.clone(), new.clone());
-            changes.push(Change {
-                path,
-                old: Some(old),
-                new,
-            });
         }
+        if empty {
+            fs::remove_dir(abs)?;
+        }
+        Ok(empty)
+    }
 
-        self.tree = derive_tree(&self.entries);
-        self.live_tree = derive_live_tree(&self.entries);
-        Ok(changes)
+    pub fn rescan(&mut self) -> io::Result<Vec<Change>> {
+        let mut job = self.take_scan_job();
+        match job.observe_full() {
+            Ok(observation) => Ok(self.finish_scan(job, observation)),
+            Err(err) => {
+                self.restore_scan_job(job);
+                Err(err)
+            }
+        }
     }
 
     pub fn apply_paths(&mut self, abs_paths: Vec<PathBuf>) -> io::Result<Vec<Change>> {
-        let canonical_paths: Vec<PathBuf> = abs_paths
-            .into_iter()
-            .filter_map(|p| normalize_event_path(&p))
-            .collect();
-
-        if canonical_paths
-            .iter()
-            .any(|p| p == &self.root.join(IGNORE_FILE_NAME))
-        {
-            return self.rescan();
+        let mut job = self.take_scan_job();
+        match job.observe_paths(abs_paths) {
+            Ok(observation) => Ok(self.finish_scan(job, observation)),
+            Err(err) => {
+                self.restore_scan_job(job);
+                Err(err)
+            }
         }
+    }
 
-        let ignore_patterns = load_ignore_patterns(&self.root)?;
+    /// Detach the scanner so the filesystem can be read without holding
+    /// the state lock. Callers must not apply remote entries until the job
+    /// is handed back (the daemon serializes both behind its reconcile
+    /// gate), or a stale observation could overwrite a remote change.
+    pub fn take_scan_job(&mut self) -> ScanJob {
+        ScanJob {
+            root: self.root.clone(),
+            cache: std::mem::take(&mut self.scan_cache),
+        }
+    }
+
+    pub fn restore_scan_job(&mut self, job: ScanJob) {
+        self.scan_cache = job.cache;
+    }
+
+    /// Apply an observation to the index, update the trees, and persist.
+    pub fn finish_scan(&mut self, job: ScanJob, observation: ScanObservation) -> Vec<Change> {
+        self.restore_scan_job(job);
         let mut changes = Vec::new();
-
-        for abs_path in canonical_paths {
-            let relative = match relative_path(&self.root, &abs_path) {
-                Ok(r) if !r.is_empty() => r,
-                _ => continue,
-            };
-            self.apply_one_path(&abs_path, &relative, &ignore_patterns, &mut changes)?;
+        match observation {
+            ScanObservation::Full {
+                ignore_patterns,
+                live,
+            } => {
+                let mut seen = live.unstable;
+                for (path, live_entry) in live.entries {
+                    seen.insert(path.clone());
+                    self.update_entry(&path, live_entry, &mut changes);
+                }
+                let old_paths: Vec<String> = self.entries.keys().cloned().collect();
+                for path in old_paths {
+                    if seen.contains(&path) || should_ignore(&path, &ignore_patterns) {
+                        continue;
+                    }
+                    let Some(old) = self.entries.get(&path).cloned() else {
+                        continue;
+                    };
+                    if old.kind == EntryKind::Tombstone {
+                        continue;
+                    }
+                    let version = self.next_version();
+                    let new = tombstone_entry(&path, &old, version);
+                    self.set_entry(path.clone(), new.clone());
+                    changes.push(Change {
+                        path,
+                        old: Some(old),
+                        new,
+                    });
+                }
+                self.tree = derive_tree(&self.entries);
+                self.live_tree = derive_live_tree(&self.entries);
+            }
+            ScanObservation::Paths(observed) => {
+                for (relative, observation) in observed {
+                    match observation {
+                        PathObservation::Skip => {}
+                        PathObservation::Missing => {
+                            self.tombstone_descendants(&relative, &mut changes);
+                        }
+                        PathObservation::Entry(live) => {
+                            self.update_entry(&relative, live, &mut changes);
+                        }
+                        PathObservation::Dir { entry, children } => {
+                            self.update_entry(&relative, entry, &mut changes);
+                            for (path, live) in children {
+                                self.update_entry(&path, live, &mut changes);
+                            }
+                        }
+                    }
+                }
+                if !changes.is_empty() {
+                    let changed_paths: Vec<String> =
+                        changes.iter().map(|c| c.path.clone()).collect();
+                    update_tree_snapshot(&mut self.tree, &self.entries, &changed_paths, |_| true);
+                    update_tree_snapshot(&mut self.live_tree, &self.entries, &changed_paths, |e| {
+                        e.kind != EntryKind::Tombstone
+                    });
+                }
+            }
         }
-
-        self.scan_cache.save(&self.root.join(STATE_DIR));
-
+        // Persist every scan's changes: an unsaved local version could be
+        // re-issued after a crash with the same (lamport, origin) but
+        // different content, which peers would then never accept.
         if !changes.is_empty() {
-            let changed_paths: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
-            update_tree_snapshot(&mut self.tree, &self.entries, &changed_paths, |_| true);
-            update_tree_snapshot(&mut self.live_tree, &self.entries, &changed_paths, |e| {
-                e.kind != EntryKind::Tombstone
-            });
             self.save_lamport();
             self.save_entries();
         }
-
-        Ok(changes)
-    }
-
-    fn apply_one_path(
-        &mut self,
-        abs_path: &Path,
-        relative: &str,
-        ignore_patterns: &[crate::ignore::IgnorePattern],
-        changes: &mut Vec<Change>,
-    ) -> io::Result<()> {
-        if should_ignore(relative, ignore_patterns) {
-            return Ok(());
-        }
-
-        match fs::symlink_metadata(abs_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                if let Some(target) = crate::scan::read_supported_symlink(abs_path)? {
-                    let live = Entry {
-                        path: relative.to_string(),
-                        kind: EntryKind::Symlink,
-                        content_hash: None,
-                        symlink_target: Some(target),
-                        size: 0,
-                        mode: None,
-                        version: placeholder_version(),
-                    };
-                    self.update_entry(relative, live, changes);
-                }
-            }
-            Ok(metadata) if metadata.is_file() => {
-                let Some(observed) = crate::scan::observe_file_cached(
-                    abs_path,
-                    relative,
-                    metadata,
-                    true,
-                    &mut self.scan_cache,
-                )?
-                else {
-                    tracing::debug!("file still changing; skipping {relative}");
-                    return Ok(());
-                };
-                let live = Entry {
-                    path: relative.to_string(),
-                    kind: EntryKind::File,
-                    content_hash: Some(observed.content_hash),
-                    symlink_target: None,
-                    size: observed.size,
-                    mode: observed.mode,
-                    version: placeholder_version(),
-                };
-                self.update_entry(relative, live, changes);
-            }
-            Ok(metadata) if metadata.is_dir() => {
-                let live = Entry {
-                    path: relative.to_string(),
-                    kind: EntryKind::Dir,
-                    content_hash: None,
-                    symlink_target: None,
-                    size: 0,
-                    mode: mode(&metadata),
-                    version: placeholder_version(),
-                };
-                self.update_entry(relative, live, changes);
-                let mut dir_entries = BTreeMap::new();
-                let mut unstable = std::collections::BTreeSet::new();
-                scan_dir(
-                    &self.root,
-                    abs_path,
-                    ignore_patterns,
-                    &mut dir_entries,
-                    &mut unstable,
-                    &mut self.scan_cache,
-                )?;
-                for (path, live) in dir_entries {
-                    self.update_entry(&path, live, changes);
-                }
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                self.tombstone_descendants(relative, changes);
-            }
-            Err(err) => return Err(err),
-        }
-        Ok(())
+        changes
     }
 
     fn update_entry(&mut self, path: &str, live: Entry, changes: &mut Vec<Change>) {
@@ -521,7 +770,7 @@ impl FolderState {
             && live.kind != EntryKind::Dir;
         let mut new = live;
         new.version = self.next_version();
-        self.entries.insert(path.to_string(), new.clone());
+        self.set_entry(path.to_string(), new.clone());
         changes.push(Change {
             path: path.to_string(),
             old: existing,
@@ -547,7 +796,7 @@ impl FolderState {
             }
             let version = self.next_version();
             let new = tombstone_entry(&path, &old, version);
-            self.entries.insert(path.clone(), new.clone());
+            self.set_entry(path.clone(), new.clone());
             changes.push(Change {
                 path,
                 old: Some(old),
@@ -571,7 +820,7 @@ impl FolderState {
             }
             let version = self.next_version();
             let new = tombstone_entry(&path, &old, version);
-            self.entries.insert(path.clone(), new.clone());
+            self.set_entry(path.clone(), new.clone());
             changes.push(Change {
                 path,
                 old: Some(old),
@@ -665,7 +914,7 @@ impl FolderState {
         let count = to_remove.len();
         if count > 0 {
             for key in &to_remove {
-                self.entries.remove(key);
+                self.remove_entry(key);
             }
             self.tree = derive_tree(&self.entries);
             self.live_tree = derive_live_tree(&self.entries);
@@ -683,12 +932,251 @@ impl FolderState {
     }
 }
 
-/// Write `bytes` to `path` atomically: write a sibling temp file, then
-/// rename over the destination, so readers never observe a truncated file.
+impl ScanJob {
+    pub fn observe_full(&mut self) -> io::Result<ScanObservation> {
+        let ignore_patterns = load_ignore_patterns(&self.root)?;
+        let live = scan_folder(&self.root, &mut self.cache)?;
+        let mut seen = live.unstable.clone();
+        seen.extend(live.entries.keys().cloned());
+        self.cache.retain_paths(&seen);
+        self.cache.save(&self.root.join(STATE_DIR));
+        Ok(ScanObservation::Full {
+            ignore_patterns,
+            live,
+        })
+    }
+
+    pub fn observe_paths(&mut self, abs_paths: Vec<PathBuf>) -> io::Result<ScanObservation> {
+        let canonical_paths: Vec<PathBuf> = abs_paths
+            .into_iter()
+            .filter_map(|p| normalize_event_path(&p))
+            .collect();
+
+        if canonical_paths
+            .iter()
+            .any(|p| p == &self.root.join(IGNORE_FILE_NAME))
+        {
+            return self.observe_full();
+        }
+
+        let ignore_patterns = load_ignore_patterns(&self.root)?;
+        let mut observed = Vec::new();
+        for abs_path in canonical_paths {
+            let relative = match relative_path(&self.root, &abs_path) {
+                Ok(r) if !r.is_empty() => r,
+                _ => continue,
+            };
+            let observation = if should_ignore(&relative, &ignore_patterns) {
+                PathObservation::Skip
+            } else {
+                self.observe_one_path(&abs_path, &relative, &ignore_patterns)?
+            };
+            observed.push((relative, observation));
+        }
+        self.cache.save(&self.root.join(STATE_DIR));
+        Ok(ScanObservation::Paths(observed))
+    }
+
+    fn observe_one_path(
+        &mut self,
+        abs_path: &Path,
+        relative: &str,
+        ignore_patterns: &[crate::ignore::IgnorePattern],
+    ) -> io::Result<PathObservation> {
+        // A path that vanishes at any point while being observed is gone.
+        let missing_if_vanished = |result: io::Result<PathObservation>| match result {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathObservation::Missing),
+            other => other,
+        };
+        let metadata = match fs::symlink_metadata(abs_path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(PathObservation::Missing);
+            }
+            Err(err) => return Err(err),
+        };
+        if metadata.file_type().is_symlink() {
+            return missing_if_vanished((|| {
+                Ok(match crate::scan::read_supported_symlink(abs_path)? {
+                    Some(target) => PathObservation::Entry(Entry {
+                        path: relative.to_string(),
+                        kind: EntryKind::Symlink,
+                        content_hash: None,
+                        symlink_target: Some(target),
+                        size: 0,
+                        mode: None,
+                        version: placeholder_version(),
+                    }),
+                    None => PathObservation::Skip,
+                })
+            })());
+        }
+        if metadata.is_file() {
+            let cache = &mut self.cache;
+            return missing_if_vanished((|| {
+                let Some(observed) =
+                    crate::scan::observe_file_cached(abs_path, relative, metadata, true, cache)?
+                else {
+                    tracing::debug!("file still changing; skipping {relative}");
+                    return Ok(PathObservation::Skip);
+                };
+                Ok(PathObservation::Entry(Entry {
+                    path: relative.to_string(),
+                    kind: EntryKind::File,
+                    content_hash: Some(observed.content_hash),
+                    symlink_target: None,
+                    size: observed.size,
+                    mode: observed.mode,
+                    version: placeholder_version(),
+                }))
+            })());
+        }
+        if metadata.is_dir() {
+            let entry = Entry {
+                path: relative.to_string(),
+                kind: EntryKind::Dir,
+                content_hash: None,
+                symlink_target: None,
+                size: 0,
+                mode: mode(&metadata),
+                version: placeholder_version(),
+            };
+            let mut children = BTreeMap::new();
+            let mut unstable = BTreeSet::new();
+            let root = self.root.clone();
+            let cache = &mut self.cache;
+            return missing_if_vanished((|| {
+                scan_dir(
+                    &root,
+                    abs_path,
+                    ignore_patterns,
+                    &mut children,
+                    &mut unstable,
+                    cache,
+                )?;
+                Ok(PathObservation::Dir { entry, children })
+            })());
+        }
+        Ok(PathObservation::Skip)
+    }
+}
+
+fn file_content_hash(entry: &Entry) -> Option<[u8; 32]> {
+    (entry.kind == EntryKind::File)
+        .then_some(entry.content_hash)
+        .flatten()
+}
+
+/// Rename `abs` to an unused sibling such as `notes.conflict-20261110-142501.txt`
+/// and return the new path.
+fn move_aside_as_conflict(abs: &Path) -> io::Result<PathBuf> {
+    let name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Keep the extension last so the copy still opens with the same app;
+    // a leading dot (".bashrc") is part of the stem, not an extension.
+    let (stem, ext) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name.as_str(), ""),
+    };
+    let stamp = conflict_timestamp();
+    for attempt in 0..1000 {
+        let suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let candidate = abs.with_file_name(format!("{stem}.conflict-{stamp}{suffix}{ext}"));
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::rename(abs, &candidate)?;
+                tracing::warn!(
+                    "kept unsynced local {} as {}",
+                    abs.display(),
+                    candidate.display()
+                );
+                return Ok(candidate);
+            }
+            Err(err) => return Err(err),
+            Ok(_) => continue,
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free conflict name for {}", abs.display()),
+    ))
+}
+
+/// UTC `YYYYMMDD-HHMMSS` for conflict copy names.
+fn conflict_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil-from-days (Howard Hinnant), valid for all post-1970 dates.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Write `bytes` to `path` atomically and durably: write a uniquely named
+/// sibling temp file, fsync it, rename it over the destination, then fsync
+/// the directory. Readers never observe a truncated file, concurrent writers
+/// (the daemon and a CLI command) never share a temp file, and a power loss
+/// cannot leave an empty file behind the rename.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    use std::io::Write;
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}-{}.tmp",
+        std::process::id(),
+        NEXT_TMP_ID.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return result;
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// Best-effort fsync of `path`'s directory so a completed rename survives a
+/// crash. Not all platforms allow opening a directory for syncing.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn load_saved_entries(state_dir: &Path) -> io::Result<BTreeMap<String, Entry>> {
@@ -727,7 +1215,11 @@ fn cleanup_recv_files(state_dir: &Path) {
     };
 
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("recv-") {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // `recv-*` are partial downloads; `.*.tmp` are `write_atomic`
+        // temp files orphaned by a crash between write and rename.
+        let stale_atomic_tmp = name.starts_with('.') && name.ends_with(".tmp");
+        if !name.starts_with("recv-") && !stale_atomic_tmp {
             continue;
         }
         if let Err(err) = remove_path_if_exists(&entry.path()) {
@@ -793,18 +1285,6 @@ fn make_dir_tree_writable(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn install_remote_dir(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => {
-            remove_path_if_exists(path)?;
-            fs::create_dir_all(path)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
-        Err(err) => Err(err),
-    }
 }
 
 #[cfg(unix)]
@@ -1187,8 +1667,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             fs::create_dir(tmp.path().join("sub")).unwrap();
             fs::write(tmp.path().join("sub/a.txt"), "local").unwrap();
-            let state =
-                FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+            let state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
             (tmp, state)
         };
 
@@ -1211,7 +1690,6 @@ mod tests {
     fn batch_failure_persists_successful_entries_and_updates_trees() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("a.txt"), "local").unwrap();
-        fs::write(tmp.path().join("blocked"), "not a directory").unwrap();
         let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
         let mut deleted = state.entry("a.txt").unwrap();
         deleted.kind = EntryKind::Tombstone;
@@ -1220,26 +1698,36 @@ mod tests {
             lamport: 10,
             origin: "node-b".to_string(),
         };
-        let failed = Entry {
-            path: "blocked/child.txt".to_string(),
+        let remote_file = |path: &str, lamport| Entry {
+            path: path.to_string(),
             kind: EntryKind::File,
             content_hash: Some(*blake3::hash(b"remote").as_bytes()),
             symlink_target: None,
             size: 6,
             mode: None,
             version: Version {
-                lamport: 11,
+                lamport,
                 origin: "node-b".to_string(),
             },
         };
-        let received = state.tmp_recv_path(&failed);
+        // A file entry whose download is missing fails; the entry after it
+        // must not be applied and its receive file must be cleaned up.
+        let failed = remote_file("failed.txt", 11);
+        let later = remote_file("later.txt", 12);
+        let received = state.tmp_recv_path(&later);
         fs::write(&received, "remote").unwrap();
         assert!(
             state
-                .apply_remote_entries(vec![(deleted.clone(), None), (failed, Some(received.clone()))])
+                .apply_remote_entries(vec![
+                    (deleted.clone(), None),
+                    (failed, None),
+                    (later, Some(received.clone())),
+                ])
                 .is_err()
         );
 
+        assert!(!tmp.path().join("later.txt").exists());
+        assert!(state.entry("later.txt").is_none());
         assert!(!tmp.path().join("a.txt").exists());
         assert!(!received.exists());
         assert_eq!(state.entry("a.txt"), Some(deleted.clone()));
@@ -1545,7 +2033,11 @@ mod tests {
 
         // The descendant tombstone must be reported alongside the file entry,
         // not silently dropped.
-        assert!(changes.iter().any(|c| c.path == "sub" && c.new.kind == EntryKind::File));
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path == "sub" && c.new.kind == EntryKind::File)
+        );
         assert!(
             changes
                 .iter()
@@ -1883,6 +2375,286 @@ mod tests {
         let state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
         assert!(state.entry("a.txt").is_none());
         assert!(!state.should_accept_remote(&tombstone));
+    }
+
+    fn remote_entry(path: &str, kind: EntryKind, lamport: u64) -> Entry {
+        Entry {
+            path: path.to_string(),
+            kind,
+            content_hash: None,
+            symlink_target: None,
+            size: 0,
+            mode: None,
+            version: Version {
+                lamport,
+                origin: "node-b".to_string(),
+            },
+        }
+    }
+
+    /// A remote file entry plus its downloaded receive file.
+    fn remote_file(
+        state: &FolderState,
+        path: &str,
+        bytes: &[u8],
+        lamport: u64,
+    ) -> (Entry, PathBuf) {
+        let mut entry = remote_entry(path, EntryKind::File, lamport);
+        entry.content_hash = Some(*blake3::hash(bytes).as_bytes());
+        entry.size = bytes.len() as u64;
+        let received = state.tmp_recv_path(&entry);
+        fs::write(&received, bytes).unwrap();
+        (entry, received)
+    }
+
+    fn conflict_copies(dir: &Path, stem: &str) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{stem}.conflict-"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn remote_update_preserves_unscanned_local_edit_as_conflict_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("notes.txt"), "synced").unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        // Edited locally, but the watcher has not delivered the event yet.
+        fs::write(tmp.path().join("notes.txt"), "local edit").unwrap();
+
+        let (entry, received) = remote_file(&state, "notes.txt", b"remote", 10);
+        state.apply_remote_entry(entry, Some(&received)).unwrap();
+
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"remote");
+        let copies = conflict_copies(tmp.path(), "notes");
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].to_string_lossy().ends_with(".txt"));
+        assert_eq!(fs::read(&copies[0]).unwrap(), b"local edit");
+
+        // The conflict copy is ordinary content: the next scan syncs it.
+        let changes = state.rescan().unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path.starts_with("notes.conflict-"))
+        );
+    }
+
+    #[test]
+    fn remote_update_of_synced_file_makes_no_conflict_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("notes.txt"), "synced").unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+
+        let (entry, received) = remote_file(&state, "notes.txt", b"remote", 10);
+        state.apply_remote_entry(entry, Some(&received)).unwrap();
+
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"remote");
+        assert!(conflict_copies(tmp.path(), "notes").is_empty());
+    }
+
+    #[test]
+    fn remote_file_over_untracked_local_file_keeps_it_as_conflict_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        fs::write(tmp.path().join("new.txt"), "created locally").unwrap();
+
+        let (entry, received) = remote_file(&state, "new.txt", b"remote", 10);
+        state.apply_remote_entry(entry, Some(&received)).unwrap();
+
+        assert_eq!(fs::read(tmp.path().join("new.txt")).unwrap(), b"remote");
+        let copies = conflict_copies(tmp.path(), "new");
+        assert_eq!(fs::read(&copies[0]).unwrap(), b"created locally");
+    }
+
+    #[test]
+    fn remote_directory_delete_keeps_ignored_and_unscanned_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".nolil"), "*.log\n").unwrap();
+        fs::create_dir_all(tmp.path().join("dir/sub")).unwrap();
+        fs::write(tmp.path().join("dir/synced.txt"), "synced").unwrap();
+        fs::write(tmp.path().join("dir/sub/synced.txt"), "synced").unwrap();
+        fs::write(tmp.path().join("dir/sub/build.log"), "ignored").unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        fs::write(tmp.path().join("dir/unscanned.txt"), "new").unwrap();
+
+        state
+            .apply_remote_entry(remote_entry("dir", EntryKind::Tombstone, 10), None)
+            .unwrap();
+
+        assert!(!tmp.path().join("dir/synced.txt").exists());
+        assert!(!tmp.path().join("dir/sub/synced.txt").exists());
+        assert_eq!(
+            fs::read(tmp.path().join("dir/sub/build.log")).unwrap(),
+            b"ignored"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("dir/unscanned.txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(state.entry("dir").unwrap().kind, EntryKind::Tombstone);
+        assert_eq!(
+            state.entry("dir/synced.txt").unwrap().kind,
+            EntryKind::Tombstone
+        );
+    }
+
+    #[test]
+    fn remote_delete_of_locally_modified_file_keeps_the_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "synced").unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        fs::write(tmp.path().join("a.txt"), "local edit").unwrap();
+
+        state
+            .apply_remote_entry(remote_entry("a.txt", EntryKind::Tombstone, 10), None)
+            .unwrap();
+        assert_eq!(fs::read(tmp.path().join("a.txt")).unwrap(), b"local edit");
+
+        // The edit wins over the delete as a newer version.
+        let changes = state.rescan().unwrap();
+        let revived = changes.iter().find(|c| c.path == "a.txt").unwrap();
+        assert_eq!(revived.new.kind, EntryKind::File);
+        assert!(revived.new.version.lamport > 10);
+    }
+
+    #[test]
+    fn remote_file_over_directory_with_unsynced_content_moves_directory_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub/a.txt"), "synced").unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        fs::write(tmp.path().join("sub/b.txt"), "unscanned").unwrap();
+
+        let (entry, received) = remote_file(&state, "sub", b"remote", 10);
+        state.apply_remote_entry(entry, Some(&received)).unwrap();
+
+        assert_eq!(fs::read(tmp.path().join("sub")).unwrap(), b"remote");
+        let copies = conflict_copies(tmp.path(), "sub");
+        assert_eq!(copies.len(), 1);
+        assert_eq!(fs::read(copies[0].join("b.txt")).unwrap(), b"unscanned");
+        assert!(!copies[0].join("a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_entries_never_write_through_symlinked_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", tmp.path().join("link")).unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        assert_eq!(state.entry("link").unwrap().kind, EntryKind::Symlink);
+
+        // Indexed symlink parent: rejected outright.
+        let (entry, received) = remote_file(&state, "link/f.txt", b"remote", 10);
+        assert!(!state.should_accept_remote(&entry));
+        assert!(
+            state
+                .apply_remote_entry(entry, Some(&received))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!tmp.path().join("real/f.txt").exists());
+        assert!(!received.exists());
+
+        // Unindexed symlink parent on disk: skipped, not followed.
+        std::os::unix::fs::symlink("real", tmp.path().join("fresh")).unwrap();
+        let (entry, received) = remote_file(&state, "fresh/f.txt", b"remote", 11);
+        assert!(
+            state
+                .apply_remote_entry(entry, Some(&received))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!tmp.path().join("real/f.txt").exists());
+
+        // Tombstones under a symlink are recorded but delete nothing.
+        fs::write(tmp.path().join("real/keep.txt"), "keep").unwrap();
+        state
+            .apply_remote_entry(
+                remote_entry("fresh/keep.txt", EntryKind::Tombstone, 12),
+                None,
+            )
+            .unwrap();
+        assert!(tmp.path().join("real/keep.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_remote_symlink_into_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        for target in [".lil", ".lil/private.key", "sub/.lil"] {
+            let mut entry = remote_entry("state", EntryKind::Symlink, 10);
+            entry.symlink_target = Some(target.to_string());
+            let err = state.apply_remote_entry(entry, None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{target}");
+        }
+        assert!(fs::symlink_metadata(tmp.path().join("state")).is_err());
+    }
+
+    #[test]
+    fn object_index_tracks_entry_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "same").unwrap();
+        fs::write(tmp.path().join("b.txt"), "same").unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        let hash = *blake3::hash(b"same").as_bytes();
+        assert!(state.object_file(hash).is_some());
+
+        fs::remove_file(tmp.path().join("a.txt")).unwrap();
+        state.rescan().unwrap();
+        let (path, _) = state.object_file(hash).unwrap();
+        assert!(path.ends_with("b.txt"));
+
+        fs::write(tmp.path().join("b.txt"), "different").unwrap();
+        state.rescan().unwrap();
+        assert!(state.object_file(hash).is_none());
+        assert!(
+            state
+                .object_file(*blake3::hash(b"different").as_bytes())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn scan_with_detached_job_matches_inline_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        fs::write(tmp.path().join("a.txt"), "a").unwrap();
+
+        let mut job = state.take_scan_job();
+        let observation = job.observe_full().unwrap();
+        let changes = state.finish_scan(job, observation);
+        assert_eq!(changes.len(), 1);
+        // Persisted immediately, so a crash cannot re-issue the version.
+        assert_eq!(
+            load_saved_entries(&tmp.path().join(STATE_DIR)).unwrap(),
+            state.entries
+        );
+        assert_eq!(
+            load_saved_lamport(&tmp.path().join(STATE_DIR)),
+            state.lamport
+        );
+        assert!(state.rescan().unwrap().is_empty());
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("data.json");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]

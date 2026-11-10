@@ -125,15 +125,14 @@ pub fn validate_symlink_target(target: &str) -> io::Result<()> {
         ));
     }
     let path = Path::new(target);
+    // A target naming an excluded component (notably `.lil`) would let
+    // writes or deletes of paths under the link reach the state directory.
     if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::Prefix(_)
-                    | std::path::Component::RootDir
-                    | std::path::Component::CurDir
-                    | std::path::Component::ParentDir
-            )
+        || path.components().any(|component| match component {
+            std::path::Component::Normal(name) => {
+                crate::ignore::should_ignore_component(&name.to_string_lossy())
+            }
+            _ => true,
         })
     {
         return Err(io::Error::new(

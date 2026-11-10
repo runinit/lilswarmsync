@@ -81,7 +81,7 @@ impl ScanCache {
         }
     }
 
-    fn lookup(&self, relative: &str, metadata: &fs::Metadata) -> Option<[u8; 32]> {
+    pub(crate) fn lookup(&self, relative: &str, metadata: &fs::Metadata) -> Option<[u8; 32]> {
         if is_recently_modified(metadata) {
             return None;
         }
@@ -125,7 +125,9 @@ pub(crate) fn observe_file_cached(
     }
     let observed = observe_file_when_stable(path, metadata, wait_for_recent)?;
     if let Some(observed) = &observed {
-        let mtime = fs::symlink_metadata(path).ok().and_then(|m| m.modified().ok());
+        let mtime = fs::symlink_metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         cache.record(relative, observed.size, mtime, observed.content_hash);
     }
     Ok(observed)
@@ -135,7 +137,14 @@ pub(crate) fn scan_folder(root: &Path, cache: &mut ScanCache) -> io::Result<Scan
     let mut entries = BTreeMap::new();
     let mut unstable = BTreeSet::new();
     let ignore_patterns = load_ignore_patterns(root)?;
-    scan_dir(root, root, &ignore_patterns, &mut entries, &mut unstable, cache)?;
+    scan_dir(
+        root,
+        root,
+        &ignore_patterns,
+        &mut entries,
+        &mut unstable,
+        cache,
+    )?;
     Ok(ScanResult { entries, unstable })
 }
 
@@ -159,61 +168,93 @@ pub(crate) fn scan_dir(
         if should_ignore(&relative, ignore_patterns) {
             continue;
         }
-
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
-            if let Some(target) = read_supported_symlink(&path)? {
-                entries.insert(
-                    relative.clone(),
-                    Entry {
-                        path: relative,
-                        kind: EntryKind::Symlink,
-                        content_hash: None,
-                        symlink_target: Some(target),
-                        size: 0,
-                        mode: None,
-                        version: placeholder_version(),
-                    },
-                );
-            }
-            continue;
-        }
-
-        let file_mode = mode(&metadata);
-        if metadata.is_dir() {
-            entries.insert(
-                relative.clone(),
-                Entry {
-                    path: relative,
-                    kind: EntryKind::Dir,
-                    content_hash: None,
-                    symlink_target: None,
-                    size: 0,
-                    mode: file_mode,
-                    version: placeholder_version(),
-                },
-            );
-            scan_dir(root, &path, ignore_patterns, entries, unstable, cache)?;
-        } else if metadata.is_file() {
-            let Some(observed) = observe_file_cached(&path, &relative, metadata, false, cache)?
-            else {
-                tracing::debug!("file still changing; skipping {relative}");
+        let result = scan_child(
+            root,
+            &path,
+            relative.clone(),
+            ignore_patterns,
+            entries,
+            unstable,
+            cache,
+        );
+        match result {
+            Ok(()) => {}
+            // The path vanished between listing and reading it (editor temp
+            // files, atomic saves). Treat it as in flux rather than failing
+            // the whole scan: it is neither recorded nor tombstoned now, and
+            // the filesystem event that follows settles it.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!("path vanished during scan; skipping {relative}");
                 unstable.insert(relative);
-                continue;
-            };
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
+fn scan_child(
+    root: &Path,
+    path: &Path,
+    relative: String,
+    ignore_patterns: &[IgnorePattern],
+    entries: &mut BTreeMap<String, Entry>,
+    unstable: &mut BTreeSet<String>,
+    cache: &mut ScanCache,
+) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        if let Some(target) = read_supported_symlink(path)? {
             entries.insert(
                 relative.clone(),
                 Entry {
                     path: relative,
-                    kind: EntryKind::File,
-                    content_hash: Some(observed.content_hash),
-                    symlink_target: None,
-                    size: observed.size,
-                    mode: observed.mode,
+                    kind: EntryKind::Symlink,
+                    content_hash: None,
+                    symlink_target: Some(target),
+                    size: 0,
+                    mode: None,
                     version: placeholder_version(),
                 },
             );
         }
+        return Ok(());
+    }
+
+    let file_mode = mode(&metadata);
+    if metadata.is_dir() {
+        entries.insert(
+            relative.clone(),
+            Entry {
+                path: relative,
+                kind: EntryKind::Dir,
+                content_hash: None,
+                symlink_target: None,
+                size: 0,
+                mode: file_mode,
+                version: placeholder_version(),
+            },
+        );
+        scan_dir(root, path, ignore_patterns, entries, unstable, cache)?;
+    } else if metadata.is_file() {
+        let Some(observed) = observe_file_cached(path, &relative, metadata, false, cache)? else {
+            tracing::debug!("file still changing; skipping {relative}");
+            unstable.insert(relative);
+            return Ok(());
+        };
+        entries.insert(
+            relative.clone(),
+            Entry {
+                path: relative,
+                kind: EntryKind::File,
+                content_hash: Some(observed.content_hash),
+                symlink_target: None,
+                size: observed.size,
+                mode: observed.mode,
+                version: placeholder_version(),
+            },
+        );
     }
 
     Ok(())
@@ -267,7 +308,7 @@ pub(crate) fn observe_file_when_stable(
     Ok(None)
 }
 
-fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     let mut file = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -352,12 +393,7 @@ mod tests {
 
         let poisoned = [7u8; 32];
         let mut cache = ScanCache::default();
-        cache.record(
-            "a.txt",
-            metadata.len(),
-            metadata.modified().ok(),
-            poisoned,
-        );
+        cache.record("a.txt", metadata.len(), metadata.modified().ok(), poisoned);
 
         let observed = observe_file_cached(&path, "a.txt", metadata, false, &mut cache)
             .unwrap()
@@ -392,12 +428,7 @@ mod tests {
         let metadata = fs::symlink_metadata(&path).unwrap();
 
         let mut cache = ScanCache::default();
-        cache.record(
-            "a.txt",
-            metadata.len(),
-            metadata.modified().ok(),
-            [7u8; 32],
-        );
+        cache.record("a.txt", metadata.len(), metadata.modified().ok(), [7u8; 32]);
 
         // mtime is current, so the poisoned cache entry must be ignored and
         // the file re-hashed.
