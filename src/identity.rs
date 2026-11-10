@@ -68,22 +68,39 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Load the node key, creating it on first use. The key file is kept at
+    /// mode 0600 and its directory (`.lil`) at 0700, so other local accounts
+    /// cannot read the key or the membership and endpoint files beside it.
+    /// Keys created by older versions with looser permissions are tightened.
     pub fn load_or_create(path: &Path) -> io::Result<Self> {
-        if let Ok(bytes) = fs::read(path) {
-            let bytes: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| io::Error::other("invalid ed25519 key file length"))?;
-            return Ok(Self {
-                signing_key: SigningKey::from_bytes(&bytes),
-            });
-        }
-
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            restrict_permissions(parent, 0o700)?;
         }
+        match fs::read(path) {
+            Ok(bytes) => {
+                let bytes: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| io::Error::other("invalid ed25519 key file length"))?;
+                restrict_permissions(path, 0o600)?;
+                return Ok(Self {
+                    signing_key: SigningKey::from_bytes(&bytes),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
-        fs::write(path, bytes)?;
+        match write_new_private_file(path, &bytes) {
+            Ok(()) => {}
+            // Another process created the key first; use that one.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Self::load_or_create(path);
+            }
+            Err(err) => return Err(err),
+        }
         Ok(Self {
             signing_key: SigningKey::from_bytes(&bytes),
         })
@@ -98,6 +115,41 @@ impl Identity {
     }
 }
 
+/// Create `path` exclusively with mode 0600 (on Unix) and write `bytes`.
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+/// Clear group/other permission bits on `path` if any are set.
+#[cfg(unix)]
+fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let current = fs::metadata(path)?.permissions().mode() & 0o777;
+    if current & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +158,28 @@ mod tests {
     fn node_id_hex_roundtrips() {
         let id = NodeId::from_bytes([7; 32]);
         assert_eq!(id.to_string().parse::<NodeId>().unwrap(), id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_and_state_dir_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".lil");
+        let key = dir.join("private.key");
+        let created = Identity::load_or_create(&key).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+
+        // Keys written by older versions with default permissions are
+        // tightened on load.
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let loaded = Identity::load_or_create(&key).unwrap();
+        assert_eq!(loaded.node_id(), created.node_id());
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(mode(&dir), 0o700);
     }
 
     #[test]
