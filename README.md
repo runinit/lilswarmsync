@@ -205,6 +205,14 @@ being tracked locally; they are **not** deleted on remote peers.
 - Periodic `SyncState` broadcasts (default every 10 s) drive repair: any node
   with a different root hash initiates a Merkle tree sync. Filesystem-change
   announcements also include a small bounded tree hint to reduce follow-up RPCs.
+- **Conflicts**: concurrent edits are resolved by version (Lamport clock,
+  then node ID); the newer one wins on every node. Before a remote version
+  replaces a local file, `lilsync` checks the file on disk: if it holds
+  changes not yet synced (or is not tracked at all), it is renamed to
+  `<name>.conflict-<YYYYMMDD-HHMMSS>.<ext>` and that copy is synced as a new
+  file. A remote deletion never removes unsynced local edits, ignored files,
+  or untracked files; a locally edited file survives a remote delete and is
+  re-synced as a new version.
 - Tombstones (records of deleted files) are persisted across restarts and
   garbage-collected after all active peers report the same state root. Nodes
   publish GC watermarks so stale tombstones are not accepted again later.

@@ -39,7 +39,10 @@ The realistic paths to file content are:
   already-secure channel; note that tickets now also embed the issuer's
   addresses, so a leaked ticket also reveals where the issuer is reachable.
 - **Key file theft**: stealing `.lil/private.key` from a compromised machine
-  allows impersonating that node. This requires physical or OS-level access.
+  allows impersonating that node. The key is created with mode 0600 inside a
+  0700 `.lil/` directory (keys from older versions are tightened on the next
+  start), so other local accounts cannot read it; theft requires access to
+  the owning account or root.
 
 ### File metadata — member-visible announcements
 
@@ -49,7 +52,8 @@ for filesystem changes, and each node's addresses and listen port. They are
 encrypted in transit, but any current group member can see them.
 
 Removed members stop receiving new announcements once remaining peers have
-applied the removal. A removed member that still has a valid old key cannot
+applied the removal. A node where `lilsync remove` is run applies it within
+a few seconds while its daemon runs (no restart needed) and broadcasts it. A removed member that still has a valid old key cannot
 download file content from peers that have the removal in their local member
 ledger.
 
@@ -64,10 +68,18 @@ the network sees only an open TCP port that speaks a Noise handshake.
 
 The TCP listener accepts inbound connections from anywhere it is reachable,
 and its port is stable across restarts (persisted in `.lil/port`), which
-makes it a predictable target. Handshakes and RPCs have timeouts, and
-non-member requests are rejected, but there is no global rate limit or
-connection cap. A targeted flood could still exhaust file descriptors or CPU;
-this is the main reason to keep the port off the public internet.
+makes it a predictable target. Mitigations:
+
+- the whole handshake and identity exchange must finish within 10 s, and the
+  identity payload read before authentication is capped at 1 KiB;
+- requests from non-members are capped at 4 KiB and rejected;
+- idle connections are closed after 120 s;
+- at most 256 inbound connections are served concurrently; further ones are
+  dropped immediately.
+
+There is no per-source rate limit, so a flood can still crowd out legitimate
+peers (up to the connection cap) or burn CPU on handshakes; this is the main
+reason to keep the port off the public internet.
 
 ## Summary
 
@@ -76,10 +88,10 @@ this is the main reason to keep the port off the public internet.
 | Passive network sniffing | Low | Noise encryption on all connections |
 | Unauthorized file download | Very low | Membership allowlist on all file RPCs |
 | Invite token interception | Low–medium | Single-use, time-limited; depends on how it is shared |
-| Key file theft (`private.key`) | Low | Requires physical or OS-level access |
+| Key file theft (`private.key`) | Low | Mode 0600 in a 0700 directory; requires the owner's account or root |
 | Address misdirection (bad ticket/gossip/DNS) | Very low | Node identity pinned in handshake; fails closed |
 | Removed-member metadata access | Low | Stops after peers learn the removal |
-| DoS via connection flood | Low–medium | Per-operation timeouts; no rate limit; stable port — keep it off the public internet |
+| DoS via connection flood | Low–medium | Handshake deadline, size caps, idle timeout, 256-connection cap; no per-source rate limit; stable port — keep it off the public internet |
 
 ## Files to Protect
 

@@ -102,13 +102,45 @@ All RPCs run over a fresh Noise-encrypted TCP connection.
 |---|---|
 | `Join` | Consume an invite token and return the full member ledger |
 | `GetRoot` | Read a peer's state root, live root, and Lamport clock |
+| `GetPeers` | Read the peer's member ledger (allowed for removed members, so they learn of their removal) |
 | `GetNode` | Read one Merkle tree node by path prefix |
-| `GetEntry` | Read one replicated entry by path |
+| `GetEntries` | Read the replicated entries listed in one tree node |
 | `GetObject` | Stream file content by content hash |
 | `Announce` | Deliver a sync-state, filesystem-changed, peers, or endpoints announcement |
 
-File content is streamed in encrypted chunks. The receiver verifies the BLAKE3
-hash before installing a downloaded object.
+File content is streamed in encrypted chunks. The sender transmits exactly
+the size announced in its header, even if the file changes underneath it.
+The receiver verifies the BLAKE3 hash before installing a downloaded object.
+
+The server bounds every connection: the handshake and identity exchange
+share a 10 s deadline, the identity payload is capped at 1 KiB, requests
+from peers not in the ledger are capped at 4 KiB, idle connections close
+after 120 s, and at most 256 inbound connections are served at once.
+Clients discard pooled connections idle for more than 60 s.
+
+## Applying Remote Changes
+
+A remote entry is applied only if its version beats the local index entry,
+and never below a path the local index holds as a live file or symlink.
+Before touching disk, the receiver checks that every parent of the path is a
+real directory (no symlink is ever written or deleted through), then
+compares what is on disk with the local index:
+
+- **Synced** content (identical to the indexed entry) is replaced or deleted.
+- **Unsynced** content — a local edit the watcher has not reported yet, or an
+  untracked file — is renamed aside to `<stem>.conflict-<UTC stamp><ext>`
+  before a remote file, directory or symlink is installed in its place. The
+  next scan syncs the copy as a new file.
+- A remote **deletion** removes only synced content. A locally edited file
+  stays (the next scan records it as a newer version, so the edit beats the
+  delete); a deleted directory keeps any untracked or ignored files.
+
+Scans read the filesystem without holding the state lock, so peers' RPCs are
+answered while large files hash. Scans and remote applies are serialized by
+the reconcile gate; filesystem events that arrive during a sync are folded
+into one full rescan that runs as soon as the sync finishes. In watcher
+mode, a dropped-events notification from the OS also triggers a full
+rescan, and a safety-net full rescan runs every 10 minutes.
 
 ## Announcements
 
@@ -162,6 +194,12 @@ ledger with their Lamport values so stale announcements cannot resurrect old
 members. Remaining peers apply the removal when they receive a newer `Peers`
 announcement or reconnect and reconcile.
 
+Ledger entries merge by Lamport value; on a tie, `removed` beats `active`, so
+concurrent changes to one member converge. Every write of `peers.json` is a
+read-merge-write under `.lil/peers.lock`, so the `remove` and `invite`
+commands can edit it while the daemon runs. The daemon reloads the file
+every 2 s, so a `remove` takes effect (and is broadcast) without a restart.
+
 ## Tombstone Garbage Collection
 
 Deletes are retained as tombstones until active peers have reported matching
@@ -177,7 +215,7 @@ All state lives in `<sync-folder>/.lil/`:
 
 | File | Contents |
 |---|---|
-| `private.key` | 32-byte Ed25519 private key |
+| `private.key` | 32-byte Ed25519 private key (mode 0600; `.lil/` is 0700) |
 | `port` | persisted RPC listen port |
 | `endpoints.json` | last known peer endpoints |
 | `daemon.lock` | exclusive sync process lock |
@@ -192,11 +230,15 @@ All state lives in `<sync-folder>/.lil/`:
 ```json
 {
   "members": [
-    { "id": "<node-id>", "status": "active", "lamport": 42, "name": "macbook" },
-    { "id": "<node-id>", "status": "removed", "lamport": 105, "name": null }
+    { "id": "<node-id>", "status": "active", "lamport": 42 },
+    { "id": "<node-id>", "status": "removed", "lamport": 105 }
   ]
 }
 ```
+
+Peer display names are not part of the ledger: they arrive with `Endpoints`
+announcements and are stored in `endpoints.json`, stripped of control
+characters and capped at 64 characters.
 
 Older files may contain a `topic_id` field from the previous transport. It is
 ignored and omitted on the next save.
