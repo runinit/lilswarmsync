@@ -13,7 +13,11 @@ use tokio::time::{Duration, timeout};
 
 const NOISE_PATTERN: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
 const MAX_HANDSHAKE_BYTES: usize = 4096;
-const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+/// The signed identity payload is ~250 bytes of JSON; anything near this
+/// limit is not a legitimate peer. Read before the peer is authenticated,
+/// so it must stay small.
+const MAX_AUTH_BYTES: usize = 1024;
+pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PLAINTEXT_CHUNK: usize = 16 * 1024;
 const MAX_CIPHERTEXT_CHUNK: usize = MAX_PLAINTEXT_CHUNK + 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +37,7 @@ pub struct NoiseConnection {
 
 impl NoiseConnection {
     /// Connect to a `host:port` endpoint; hostnames are resolved via DNS.
+    /// The caller bounds the whole call with its own connect timeout.
     pub async fn connect(endpoint: &str, identity: &Identity) -> io::Result<Self> {
         let stream = TcpStream::connect(endpoint).await?;
         let mut noise = snow::Builder::new(
@@ -73,7 +78,14 @@ impl NoiseConnection {
         Ok(connection)
     }
 
-    pub async fn accept(mut stream: TcpStream, identity: &Identity) -> io::Result<Self> {
+    /// Run the responder handshake and identity exchange. The whole
+    /// exchange shares one deadline, so an unauthenticated client cannot
+    /// hold the connection open by stalling after the first frame.
+    pub async fn accept(stream: TcpStream, identity: &Identity) -> io::Result<Self> {
+        timeout_io(HANDSHAKE_TIMEOUT, Self::accept_inner(stream, identity)).await
+    }
+
+    async fn accept_inner(mut stream: TcpStream, identity: &Identity) -> io::Result<Self> {
         let mut noise = snow::Builder::new(
             NOISE_PATTERN
                 .parse()
@@ -121,7 +133,16 @@ impl NoiseConnection {
     }
 
     pub async fn recv_json<T: for<'de> Deserialize<'de>>(&mut self) -> io::Result<T> {
-        let bytes = self.recv_blob(MAX_BLOB_BYTES).await?;
+        self.recv_json_limited(MAX_BLOB_BYTES).await
+    }
+
+    /// Like `recv_json`, rejecting messages longer than `max_len` bytes
+    /// before allocating for them.
+    pub async fn recv_json_limited<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        max_len: usize,
+    ) -> io::Result<T> {
+        let bytes = self.recv_blob(max_len).await?;
         serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
 
@@ -205,7 +226,7 @@ impl NoiseConnection {
     }
 
     async fn recv_auth(&mut self, handshake_hash: &[u8]) -> io::Result<NodeId> {
-        let payload: AuthPayload = self.recv_json().await?;
+        let payload: AuthPayload = self.recv_json_limited(MAX_AUTH_BYTES).await?;
         let node_id: NodeId = payload.node_id.parse()?;
         let signature: [u8; 64] = payload
             .signature

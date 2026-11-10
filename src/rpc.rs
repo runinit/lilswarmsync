@@ -7,7 +7,7 @@ use crate::group::{self, GroupState, MemberEntry};
 use crate::identity::{Identity, NodeId};
 use crate::protocol::{RequestMessage, ResponseMessage};
 use crate::state::{Entry, FolderState, TreeNode, hex};
-use crate::transport::{NoiseConnection, max_plaintext_chunk};
+use crate::transport::{MAX_BLOB_BYTES, NoiseConnection, max_plaintext_chunk};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, Semaphore, mpsc};
 use tokio::time::{Duration, Instant, timeout};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -26,26 +26,42 @@ const OBJECT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The server closes a connection that sends no request for this long.
+const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Pooled client connections idle longer than this are discarded rather
+/// than reused; kept well under `SERVER_IDLE_TIMEOUT` so the client does not
+/// race the server closing them.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cap on concurrently served inbound connections, members or not, so a
+/// connection flood cannot exhaust file descriptors.
+const MAX_INBOUND_CONNECTIONS: usize = 256;
+/// Largest request accepted from a peer that is not in the member ledger.
+/// The only request such a peer can usefully send is `Join`.
+const MAX_NON_MEMBER_REQUEST_BYTES: usize = 4096;
+
 const POOL_SIZE: usize = crate::sync::MAX_CONCURRENT_FETCHES;
 
 struct ConnPool {
-    idle: Mutex<HashMap<NodeId, VecDeque<NoiseConnection>>>,
+    idle: Mutex<HashMap<NodeId, VecDeque<(NoiseConnection, Instant)>>>,
 }
 
 impl ConnPool {
     fn checkout(&self, peer: NodeId) -> Option<NoiseConnection> {
-        self.idle
-            .lock()
-            .expect("conn pool poisoned")
-            .get_mut(&peer)
-            .and_then(|q| q.pop_front())
+        let mut idle = self.idle.lock().expect("conn pool poisoned");
+        let queue = idle.get_mut(&peer)?;
+        while let Some((conn, since)) = queue.pop_front() {
+            if since.elapsed() < POOL_IDLE_TIMEOUT {
+                return Some(conn);
+            }
+        }
+        None
     }
 
     fn checkin(&self, peer: NodeId, conn: NoiseConnection) {
         let mut idle = self.idle.lock().expect("conn pool poisoned");
         let queue = idle.entry(peer).or_default();
         if queue.len() < POOL_SIZE {
-            queue.push_back(conn);
+            queue.push_back((conn, Instant::now()));
         }
     }
 }
@@ -190,20 +206,23 @@ impl RpcClient {
             request_id,
             content_hash,
         };
-        let mut conn = if let Some(pooled) = self.pool.checkout(peer) {
-            pooled
-        } else {
-            self.connect(peer).await?
+        // A pooled connection may have been closed by the peer; if the
+        // request or header fails on one, retry once on a fresh connection.
+        let mut attempt = None;
+        if let Some(mut pooled) = self.pool.checkout(peer) {
+            match request_object_header(peer, &mut pooled, &request).await {
+                Ok(header) => attempt = Some((pooled, header)),
+                Err(err) => tracing::debug!("pooled connection to {peer} stale, retrying: {err}"),
+            }
+        }
+        let (mut conn, header) = match attempt {
+            Some(attempt) => attempt,
+            None => {
+                let mut conn = self.connect(peer).await?;
+                let header = request_object_header(peer, &mut conn, &request).await?;
+                (conn, header)
+            }
         };
-        conn.send_json(&request).await?;
-
-        let header: ResponseMessage = rpc_timeout(
-            OBJECT_HEADER_TIMEOUT,
-            "read object header",
-            peer,
-            conn.recv_json(),
-        )
-        .await?;
         let size = match header {
             ResponseMessage::ObjectHeader {
                 request_id: actual,
@@ -379,6 +398,18 @@ impl RpcClient {
     }
 }
 
+async fn request_object_header(
+    peer: NodeId,
+    conn: &mut NoiseConnection,
+    request: &RequestMessage,
+) -> io::Result<ResponseMessage> {
+    rpc_timeout(OBJECT_HEADER_TIMEOUT, "read object header", peer, async {
+        conn.send_json(request).await?;
+        conn.recv_json().await
+    })
+    .await
+}
+
 pub async fn spawn_server(
     identity: Arc<Identity>,
     state: Arc<RwLock<FolderState>>,
@@ -394,9 +425,20 @@ pub async fn spawn_server(
         )
     })?;
     let port = listener.local_addr()?.port();
+    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((stream, addr)) = listener.accept().await else {
+            let (stream, addr) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(err) => {
+                    // Typically EMFILE; back off instead of spinning.
+                    tracing::debug!("rpc accept failed: {err}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                tracing::debug!("rpc connection limit reached; dropping connection from {addr}");
                 continue;
             };
             let identity = Arc::clone(&identity);
@@ -405,6 +447,7 @@ pub async fn spawn_server(
             let invites_path = invites_path.clone();
             let events = events.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 if let Err(err) =
                     handle_connection(stream, addr, identity, state, group, invites_path, events)
                         .await
@@ -439,11 +482,24 @@ async fn handle_connection(
     let peer = conn.peer();
     tracing::debug!("incoming rpc peer={peer} addr={addr}");
     loop {
-        let request: RequestMessage = match conn.recv_json().await {
-            Ok(r) => r,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
+        // Non-members may only send small requests (in practice, `Join`);
+        // re-checked per request because a successful join makes the peer
+        // a member mid-connection.
+        let max_request = if group.read().await.is_known_member(&peer) {
+            MAX_BLOB_BYTES
+        } else {
+            MAX_NON_MEMBER_REQUEST_BYTES
         };
+        let request: RequestMessage =
+            match timeout(SERVER_IDLE_TIMEOUT, conn.recv_json_limited(max_request)).await {
+                Err(_) => {
+                    tracing::debug!("closing idle rpc connection peer={peer} addr={addr}");
+                    break;
+                }
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Ok(Err(e)) => return Err(e),
+            };
         if let RequestMessage::GetObject {
             request_id,
             content_hash,
@@ -494,7 +550,7 @@ async fn handle_get_object(
         return Ok(());
     };
 
-    let mut file = tokio::fs::File::open(&path)
+    let file = tokio::fs::File::open(&path)
         .await
         .map_err(|err| io::Error::other(format!("open {}: {err}", path.display())))?;
     let size = file.metadata().await?.len();
@@ -511,6 +567,12 @@ async fn handle_get_object(
     }
     conn.send_json(&ResponseMessage::ObjectHeader { request_id, size })
         .await?;
+    // Send exactly the announced size. The file can change while being
+    // read; extra bytes would desynchronize the connection for the next
+    // request, so stop at `size`. If it shrank, fail the connection so the
+    // receiver errors out instead of waiting for bytes that never come.
+    let mut file = file.take(size);
+    let mut sent = 0u64;
     let mut buf = vec![0_u8; max_plaintext_chunk()];
     loop {
         let n = file.read(&mut buf).await?;
@@ -518,6 +580,16 @@ async fn handle_get_object(
             break;
         }
         conn.send_plain_chunk(&buf[..n]).await?;
+        sent += n as u64;
+    }
+    if sent != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "object {} shrank during transfer: sent {sent} of {size} bytes",
+                hex(content_hash)
+            ),
+        ));
     }
     Ok(())
 }
@@ -573,7 +645,13 @@ async fn handle_request(
                     reason: "joiner id does not match RPC peer".to_string(),
                 };
             }
-            match group::consume_invite(invites_path, &secret) {
+            // File locking and I/O; keep it off the async workers.
+            let path = invites_path.to_path_buf();
+            let consumed =
+                tokio::task::spawn_blocking(move || group::consume_invite(&path, &secret))
+                    .await
+                    .unwrap_or_else(|err| Err(io::Error::other(err)));
+            match consumed {
                 Ok(true) => {
                     let mut group = group.write().await;
                     match group.add_active_peer(peer) {
