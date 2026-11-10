@@ -22,6 +22,14 @@ impl Cli {
         }
     }
 
+    /// Commands that only print local state and never open sockets.
+    pub fn output_only(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Status { .. } | Command::Peers { .. } | Command::DumpState { .. }
+        )
+    }
+
     pub fn status_mode(&self) -> bool {
         matches!(
             self.command,

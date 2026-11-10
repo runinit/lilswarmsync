@@ -35,6 +35,10 @@ use std::sync::Arc;
 fn main() {
     let cli = Cli::parse();
 
+    if cli.output_only() {
+        restore_default_sigpipe();
+    }
+
     if let Some(log_path) = cli.daemon_log_path() {
         if let Err(err) = daemonize() {
             eprintln!("daemonize failed: {err}");
@@ -64,6 +68,17 @@ fn main() {
     if let Err(err) = rt.block_on(run(cli)) {
         tracing::error!("{err}");
         std::process::exit(1);
+    }
+}
+
+/// Rust ignores SIGPIPE, so printing into a closed pipe (`lilsync status |
+/// head -1`) makes `println!` panic. Commands that only print restore the
+/// default action and exit quietly instead. The daemon must keep ignoring
+/// SIGPIPE, or a peer closing a TCP connection would kill it.
+fn restore_default_sigpipe() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 }
 
