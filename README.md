@@ -150,7 +150,10 @@ lilsync remove <folder> <id>
 - `--name` sets a human-readable label shared with peers while the daemon runs.
 - `--poll` uses filesystem polling instead of native OS notifications.
 - `--interval-ms` sets the watcher debounce window (default 500 ms).
-- `--announce-interval-secs` sets how often `SyncState` is broadcast (default 10 s).
+- `--announce-interval-secs` sets how often the daemon checks whether to
+  re-announce its state (default 10 s). Local changes are announced
+  immediately; state that changed by other means (such as a sync) goes out
+  at the next check, and unchanged state is re-announced every 60 s.
 - `--port` sets the RPC listen port. The port is persisted in `.lil/port` and
   reused on later runs, so peers keep a stable address for this node; without
   `--port` the first run picks a free port. Each synced folder on a machine

@@ -151,7 +151,7 @@ member ledger and matches the authenticated RPC peer.
 | Message | Published by | When |
 |---|---|---|
 | `FilesystemChanged` | any node | after local filesystem changes |
-| `SyncState` | any node | on startup and periodically |
+| `SyncState` | any node | on startup, to each peer the first time it is heard from, when the state changed since the last announcement (checked every `--announce-interval-secs`), and every 60 s |
 | `Peers` | any node | after join/removal and periodically |
 | `Endpoints` | any node | on startup, after a join, and periodically |
 

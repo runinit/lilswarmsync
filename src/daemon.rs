@@ -75,6 +75,8 @@ pub struct DaemonShared {
     pub local_origin: String,
     pub address_book: AddressBook,
     pub state_dir: PathBuf,
+    /// Peers that have received this daemon's state since it started.
+    pub greeted_peers: Arc<std::sync::Mutex<std::collections::HashSet<NodeId>>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -282,6 +284,7 @@ pub async fn run_sync(
         local_origin: local_origin.clone(),
         address_book: Arc::clone(&address_book),
         state_dir: state_dir.clone(),
+        greeted_peers: Arc::default(),
     };
 
     {
@@ -783,6 +786,47 @@ async fn publish(rpc_client: &RpcClient, group: Arc<RwLock<GroupState>>, message
     }
 }
 
+/// Send this daemon's state to `peer` the first time it is heard from.
+/// Otherwise a peer that starts or joins while this node is idle would wait
+/// for the next heartbeat (up to `SYNC_STATE_HEARTBEAT_SECS`) before it
+/// learns this node's root and syncs. The peer is only marked greeted once
+/// the send succeeds, so a peer whose endpoint is not known yet is retried
+/// on its next announcement.
+fn greet_peer(peer: NodeId, shared: &DaemonShared) {
+    if !shared
+        .greeted_peers
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(peer)
+    {
+        return;
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let snapshot = {
+            let state = shared.state.read().await;
+            StateSnapshot::from_state(&state)
+        };
+        let message = GossipMessage::SyncState {
+            origin: shared.local_origin.clone(),
+            state_root: snapshot.state_root,
+            live_root: snapshot.live_root,
+            lamport: snapshot.lamport,
+            state_nodes: snapshot.state_nodes,
+            live_nodes: snapshot.live_nodes,
+            gc_watermark: snapshot.gc_watermark,
+        };
+        if let Err(err) = shared.publisher.announce(peer, message).await {
+            tracing::debug!("initial state to peer={peer} failed: {err}");
+            shared
+                .greeted_peers
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&peer);
+        }
+    });
+}
+
 async fn handle_announcement(
     peer: NodeId,
     message: GossipMessage,
@@ -807,6 +851,7 @@ async fn handle_announcement(
         return Ok(());
     }
     shared.status.note_seen(peer);
+    greet_peer(peer, &shared);
     if let Some(snapshot) =
         merge_remote_gc_watermark(Arc::clone(&shared.state), message_gc_watermark(&message)).await
     {
