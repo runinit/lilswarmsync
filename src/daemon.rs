@@ -28,32 +28,36 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 const MAX_FILESYSTEM_CHANGED_BYTES: usize = 3_000;
 const SYNC_STATE_HEARTBEAT_SECS: u64 = 60;
 const PEERS_HEARTBEAT_SECS: u64 = 300;
+/// How often to pick up `peers.json` edits made by CLI commands (e.g. a
+/// `remove`) while the daemon runs.
+const MEMBERSHIP_RELOAD_SECS: u64 = 2;
+/// Safety-net full rescan in watcher mode, catching changes whose events
+/// the OS dropped without reporting an overflow.
+const PERIODIC_RESCAN_SECS: u64 = 600;
 
 #[derive(Default)]
 pub struct SyncActivity {
-    active: AtomicBool,
     pending_rescan: AtomicBool,
+    drain_scheduled: AtomicBool,
 }
 
 impl SyncActivity {
-    pub fn begin(&self) {
-        self.active.store(true, AtomicOrdering::SeqCst);
-    }
-
-    pub fn end(&self) {
-        self.active.store(false, AtomicOrdering::SeqCst);
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active.load(AtomicOrdering::SeqCst)
-    }
-
     pub fn defer_rescan(&self) {
         self.pending_rescan.store(true, AtomicOrdering::SeqCst);
     }
 
     pub fn take_pending_rescan(&self) -> bool {
         self.pending_rescan.swap(false, AtomicOrdering::SeqCst)
+    }
+
+    /// Returns true if the caller should spawn the (single) task that runs
+    /// deferred rescans once the reconcile gate frees up.
+    fn schedule_drain(&self) -> bool {
+        !self.drain_scheduled.swap(true, AtomicOrdering::SeqCst)
+    }
+
+    fn drain_started(&self) {
+        self.drain_scheduled.store(false, AtomicOrdering::SeqCst);
     }
 }
 
@@ -334,6 +338,12 @@ pub async fn run_sync(
     let mut announce_interval =
         tokio::time::interval(Duration::from_secs(announce_interval_secs.max(1)));
     announce_interval.tick().await;
+    let mut membership_interval =
+        tokio::time::interval(Duration::from_secs(MEMBERSHIP_RELOAD_SECS));
+    membership_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut rescan_interval = tokio::time::interval(Duration::from_secs(PERIODIC_RESCAN_SECS));
+    rescan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    rescan_interval.tick().await;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -344,19 +354,28 @@ pub async fn run_sync(
                 return Ok(());
             }
             Some(paths) = fs_rx.recv() => {
-                if sync_activity.is_active() {
-                    sync_activity.defer_rescan();
-                    tracing::debug!("filesystem event deferred while remote sync is active");
-                    continue;
+                handle_filesystem_event(&shared, paths).await;
+            }
+            _ = rescan_interval.tick(), if !poll => {
+                tracing::debug!("periodic full rescan");
+                handle_filesystem_event(&shared, Vec::new()).await;
+            }
+            _ = membership_interval.tick() => {
+                let reloaded = group.write().await.reload_if_changed();
+                match reloaded {
+                    Ok(update) if update.changed => {
+                        tracing::info!(
+                            "peers.json changed on disk active={}",
+                            update.active_peers.len()
+                        );
+                        if update.removed_self {
+                            tracing::warn!("this node is marked removed from the group");
+                        }
+                        publish_peers(&rpc_client, Arc::clone(&group), &local_origin).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!("could not reload peers.json: {err}"),
                 }
-                apply_filesystem_paths(
-                    Arc::clone(&state),
-                    &rpc_client,
-                    Arc::clone(&group),
-                    &local_origin,
-                    paths,
-                )
-                .await;
             }
             Some(event) = rpc_event_rx.recv() => {
                 match event {
@@ -430,6 +449,51 @@ async fn shutdown_signal() {
     }
 }
 
+/// Scan for a batch of filesystem events (empty `paths` means a full
+/// rescan). Scans and remote applies are serialized by the reconcile gate,
+/// so if a sync holds it the scan is deferred to a full rescan that runs as
+/// soon as the gate frees, rather than blocking the event loop.
+async fn handle_filesystem_event(shared: &DaemonShared, paths: Vec<PathBuf>) {
+    match Arc::clone(&shared.reconcile_gate).try_lock_owned() {
+        Ok(_gate) => {
+            apply_filesystem_paths(
+                Arc::clone(&shared.state),
+                &shared.publisher,
+                Arc::clone(&shared.group),
+                &shared.local_origin,
+                paths,
+            )
+            .await;
+        }
+        Err(_) => {
+            shared.sync_activity.defer_rescan();
+            tracing::debug!("filesystem event deferred while remote sync is active");
+            if shared.sync_activity.schedule_drain() {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let _gate = shared.reconcile_gate.lock().await;
+                    shared.sync_activity.drain_started();
+                    if shared.sync_activity.take_pending_rescan() {
+                        tracing::debug!("running deferred filesystem rescan");
+                        apply_filesystem_paths(
+                            Arc::clone(&shared.state),
+                            &shared.publisher,
+                            Arc::clone(&shared.group),
+                            &shared.local_origin,
+                            Vec::new(),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Scan and publish local changes. The caller must hold the reconcile gate:
+/// the filesystem is read without the state lock (so peers' RPCs are served
+/// while large files hash), which is only safe while no remote entries are
+/// being applied.
 pub async fn apply_filesystem_paths(
     state: Arc<RwLock<FolderState>>,
     rpc_client: &RpcClient,
@@ -447,37 +511,43 @@ pub async fn apply_filesystem_paths(
     // Scanning stats, hashes, and sleeps waiting for unstable files; run it
     // on the blocking pool so a slow file cannot stall the async workers
     // serving RPCs and announcements.
-    let update = {
-        let state = Arc::clone(&state);
-        let local_origin = local_origin.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut state = state.blocking_write();
-            let before_state = state.root_hash();
-            let before_live = state.live_root_hash();
-            let result = if paths.is_empty() {
-                state.rescan()
-            } else {
-                state.apply_paths(paths)
-            };
-            match result {
-                Ok(changes) if changes.is_empty() => None,
-                Ok(changes) => {
-                    print_changes(before_state, before_live, &state, &changes);
-                    let snapshot = StateSnapshot::from_state(&state);
-                    let hint = build_tree_hint(&state, &changes, &snapshot, &local_origin);
-                    Some((changes, snapshot, hint))
-                }
-                Err(err) => {
-                    tracing::warn!("scan failed: {err}");
-                    None
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|err| {
+    let job = state.write().await.take_scan_job();
+    let observed = tokio::task::spawn_blocking(move || {
+        let mut job = job;
+        let observation = if paths.is_empty() {
+            job.observe_full()
+        } else {
+            job.observe_paths(paths)
+        };
+        (job, observation)
+    })
+    .await;
+    let update = match observed {
+        Err(err) => {
+            // The scan cache went down with the task; it is only an
+            // optimization and rebuilds on the next scans.
             tracing::warn!("scan task failed: {err}");
             None
-        })
+        }
+        Ok((job, Err(err))) => {
+            state.write().await.restore_scan_job(job);
+            tracing::warn!("scan failed: {err}");
+            None
+        }
+        Ok((job, Ok(observation))) => {
+            let mut state = state.write().await;
+            let before_state = state.root_hash();
+            let before_live = state.live_root_hash();
+            let changes = state.finish_scan(job, observation);
+            if changes.is_empty() {
+                None
+            } else {
+                print_changes(before_state, before_live, &state, &changes);
+                let snapshot = StateSnapshot::from_state(&state);
+                let hint = build_tree_hint(&state, &changes, &snapshot, local_origin);
+                Some((changes, snapshot, hint))
+            }
+        }
     };
     let changes_count = update
         .as_ref()
@@ -924,7 +994,6 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
             if remote_state_root == local.state_root && remote_live_root == local.live_root {
                 Ok(None)
             } else if use_advertised_root {
-                shared.sync_activity.begin();
                 shared.status.begin_sync(peer);
                 match sync::reconcile_with_advertised_root(
                     rpc_client,
@@ -944,7 +1013,6 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
                     Err(err) => Err(err),
                 }
             } else {
-                shared.sync_activity.begin();
                 shared.status.begin_sync(peer);
                 match sync::reconcile_with_peer(
                     rpc_client,
@@ -994,20 +1062,9 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
             )
             .await;
         }
-        shared.sync_activity.end();
+        // Events deferred after this point are drained by the task that
+        // `handle_filesystem_event` spawned, once this task drops the gate.
         shared.status.end_sync(peer);
-
-        if shared.sync_activity.take_pending_rescan() {
-            tracing::debug!("running filesystem rescan queued at remote sync boundary");
-            apply_filesystem_paths(
-                Arc::clone(&shared.state),
-                &shared.publisher,
-                Arc::clone(&shared.group),
-                &shared.local_origin,
-                Vec::new(),
-            )
-            .await;
-        }
 
         maybe_gc_tombstones(
             Arc::clone(&shared.state),

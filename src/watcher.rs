@@ -49,32 +49,57 @@ fn spawn_watcher(
     Ok(thread::spawn(move || {
         let _watcher = watcher;
         while let Ok(result) = watch_rx.recv() {
-            match result {
-                Ok(event) => {
-                    tracing::debug!("filesystem event: {:?}", event.kind);
-                    let mut paths = if is_relevant_event(&event) {
-                        event.paths
-                    } else {
-                        Vec::new()
-                    };
-                    drain_debounce_window(&watch_rx, debounce, &mut paths);
-                    paths.retain(|path| !is_ignored_event_path(path));
-                    paths.sort();
-                    paths.dedup();
-                    if !paths.is_empty() {
-                        let _ = tx.send(paths);
-                    }
-                }
-                Err(err) => tracing::warn!("filesystem watch error: {err}"),
+            let mut batch = Batch::default();
+            batch.add(result);
+            drain_debounce_window(&watch_rx, debounce, &mut batch);
+            // An empty path list asks the daemon for a full rescan.
+            if batch.needs_rescan {
+                let _ = tx.send(Vec::new());
+                continue;
+            }
+            let mut paths = batch.paths;
+            paths.retain(|path| !is_ignored_event_path(path));
+            paths.sort();
+            paths.dedup();
+            if !paths.is_empty() {
+                let _ = tx.send(paths);
             }
         }
     }))
 }
 
+#[derive(Default)]
+struct Batch {
+    paths: Vec<PathBuf>,
+    needs_rescan: bool,
+}
+
+impl Batch {
+    fn add(&mut self, result: notify::Result<Event>) {
+        match result {
+            Ok(event) => {
+                tracing::debug!("filesystem event: {:?}", event.kind);
+                // The OS dropped events (e.g. inotify queue overflow): the
+                // individual paths can no longer be trusted to be complete.
+                if event.need_rescan() {
+                    tracing::warn!("filesystem events were dropped; scheduling full rescan");
+                    self.needs_rescan = true;
+                } else if is_relevant_event(&event) {
+                    self.paths.extend(event.paths);
+                }
+            }
+            Err(err) => {
+                tracing::warn!("filesystem watch error: {err}; scheduling full rescan");
+                self.needs_rescan = true;
+            }
+        }
+    }
+}
+
 fn drain_debounce_window(
     rx: &mpsc::Receiver<notify::Result<Event>>,
     debounce: Duration,
-    paths: &mut Vec<PathBuf>,
+    batch: &mut Batch,
 ) {
     let deadline = Instant::now() + debounce;
     loop {
@@ -84,13 +109,7 @@ fn drain_debounce_window(
         }
 
         match rx.recv_timeout(remaining) {
-            Ok(Ok(event)) => {
-                tracing::debug!("filesystem event: {:?}", event.kind);
-                if is_relevant_event(&event) {
-                    paths.extend(event.paths);
-                }
-            }
-            Ok(Err(err)) => tracing::warn!("filesystem watch error: {err}"),
+            Ok(result) => batch.add(result),
             Err(mpsc::RecvTimeoutError::Timeout) => return,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
@@ -141,6 +160,26 @@ mod tests {
         )));
         assert!(is_ignored_event_path(Path::new(".lil/recv-file")));
         assert!(!is_ignored_event_path(Path::new("/tmp/root/file.txt")));
+    }
+
+    #[test]
+    fn dropped_events_and_errors_request_rescan() {
+        let mut batch = Batch::default();
+        batch.add(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Any,
+        ))
+        .add_path("/tmp/root/a.txt".into())));
+        assert!(!batch.needs_rescan);
+        assert_eq!(batch.paths.len(), 1);
+
+        batch.add(Ok(
+            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+        assert!(batch.needs_rescan);
+
+        let mut batch = Batch::default();
+        batch.add(Err(notify::Error::generic("queue overflow")));
+        assert!(batch.needs_rescan);
     }
 
     #[test]
