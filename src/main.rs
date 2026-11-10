@@ -86,10 +86,7 @@ async fn run(cli: Cli) -> io::Result<()> {
             return remove_peer_cmd(&state_dir, &target);
         }
         Command::Peers { folder } => {
-            fs::create_dir_all(&folder)?;
-            let state_dir = folder.join(".lil");
-            fs::create_dir_all(&state_dir)?;
-            return peers_cmd(&state_dir);
+            return peers_cmd(&folder);
         }
         Command::Status { folder } => {
             return status_cmd(&folder);

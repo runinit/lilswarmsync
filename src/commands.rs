@@ -11,7 +11,7 @@ use crate::tree::derive_tree;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const KEY_FILE: &str = "private.key";
@@ -97,12 +97,12 @@ pub fn create_invite(
     Ok(())
 }
 
-pub fn peers_cmd(state_dir: &Path) -> io::Result<()> {
-    let identity = Identity::load_or_create(&state_dir.join(KEY_FILE))?;
+pub fn peers_cmd(folder: &Path) -> io::Result<()> {
+    let state_dir = existing_state_dir(folder)?;
+    let identity = Identity::load(&state_dir.join(KEY_FILE))?;
     let node_id = identity.node_id();
-    let peers_path = state_dir.join(PEERS_FILE);
-    let group = GroupState::load_or_init(peers_path, node_id)?;
-    let addresses = endpoints::load_address_book(state_dir);
+    let group = GroupState::load(state_dir.join(PEERS_FILE), node_id)?;
+    let addresses = endpoints::load_address_book(&state_dir);
     for member in group.members() {
         let marker = if member.id == node_id.to_string() {
             " [self]"
@@ -120,8 +120,26 @@ pub fn peers_cmd(state_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn status_cmd(folder: &Path) -> io::Result<()> {
+/// Return `folder/.lil` if it holds a node key, without creating anything.
+/// Read-only commands use this so a mistyped path reports an error instead
+/// of silently becoming a new, empty node.
+fn existing_state_dir(folder: &Path) -> io::Result<PathBuf> {
     let state_dir = folder.join(".lil");
+    if state_dir.join(KEY_FILE).is_file() {
+        return Ok(state_dir);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{} is not a lilsync folder (no .lil/{KEY_FILE}); \
+             run `lilsync start` or `lilsync join` first",
+            folder.display()
+        ),
+    ))
+}
+
+pub fn status_cmd(folder: &Path) -> io::Result<()> {
+    let state_dir = existing_state_dir(folder)?;
 
     println!("daemon    {}", daemon_running_status(&state_dir));
 
@@ -138,9 +156,9 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
     );
     println!();
 
-    let identity = Identity::load_or_create(&state_dir.join(KEY_FILE))?;
+    let identity = Identity::load(&state_dir.join(KEY_FILE))?;
     let node_id = identity.node_id();
-    let group = GroupState::load_or_init(state_dir.join(PEERS_FILE), node_id)?;
+    let group = GroupState::load(state_dir.join(PEERS_FILE), node_id)?;
     let addresses = endpoints::load_address_book(&state_dir);
     let members = group.members();
     let others: Vec<_> = members
@@ -417,6 +435,58 @@ pub fn acquire_daemon_lock(state_dir: &Path) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn list_tree(root: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    stack.push(entry.path());
+                }
+                out.push((entry.path(), meta.len(), meta.modified().ok()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn read_only_commands_do_not_initialise_a_plain_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("plain");
+        fs::create_dir(&folder).unwrap();
+
+        let err = status_cmd(&folder).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("not a lilsync folder"), "{err}");
+        assert_eq!(peers_cmd(&folder).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!folder.join(".lil").exists());
+
+        let missing = tmp.path().join("typo");
+        assert!(status_cmd(&missing).is_err());
+        assert!(peers_cmd(&missing).is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn read_only_commands_leave_state_files_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".lil");
+        let identity = Identity::load_or_create(&state_dir.join(KEY_FILE)).unwrap();
+        // A key without a peers file: the read-only path must not create it.
+        let before = list_tree(tmp.path());
+
+        status_cmd(tmp.path()).unwrap();
+        peers_cmd(tmp.path()).unwrap();
+        assert_eq!(list_tree(tmp.path()), before);
+        assert!(!state_dir.join(PEERS_FILE).exists());
+
+        let group = GroupState::load(state_dir.join(PEERS_FILE), identity.node_id()).unwrap();
+        assert_eq!(group.members().len(), 1);
+        assert_eq!(group.members()[0].id, identity.node_id().to_string());
+    }
 
     #[test]
     fn secret_key_is_reused_from_disk() {

@@ -51,8 +51,20 @@ pub struct MemberMerge {
 
 impl GroupState {
     pub fn load_or_init(path: PathBuf, local_id: NodeId) -> io::Result<Self> {
-        let local_id = local_id.to_string();
         let _lock = lock_sibling(&path)?;
+        let mut state = Self::read(path, local_id)?;
+        state.write_locked()?;
+        Ok(state)
+    }
+
+    /// Read the ledger without writing anything, for read-only commands.
+    /// The local node is listed as active if the file does not have it yet.
+    pub fn load(path: PathBuf, local_id: NodeId) -> io::Result<Self> {
+        Self::read(path, local_id)
+    }
+
+    fn read(path: PathBuf, local_id: NodeId) -> io::Result<Self> {
+        let local_id = local_id.to_string();
         let mut members: BTreeMap<String, MemberEntry> = load_peers_file(&path)?
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
@@ -70,14 +82,12 @@ impl GroupState {
             );
         }
 
-        let mut state = Self {
+        Ok(Self {
             path,
             local_id,
             members,
             disk_stamp: None,
-        };
-        state.write_locked()?;
-        Ok(state)
+        })
     }
 
     /// Merge a ledger received when joining into `path` (newest entry per

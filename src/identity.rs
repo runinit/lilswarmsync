@@ -106,6 +106,18 @@ impl Identity {
         })
     }
 
+    /// Load an existing node key without creating it or changing any
+    /// permissions, for read-only commands. Fails with `NotFound` if the
+    /// key does not exist.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes: [u8; 32] = fs::read(path)?
+            .try_into()
+            .map_err(|_| io::Error::other("invalid ed25519 key file length"))?;
+        Ok(Self {
+            signing_key: SigningKey::from_bytes(&bytes),
+        })
+    }
+
     pub fn node_id(&self) -> NodeId {
         NodeId::from_bytes(self.signing_key.verifying_key().to_bytes())
     }
