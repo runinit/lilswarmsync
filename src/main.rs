@@ -122,6 +122,7 @@ async fn run(cli: Cli) -> io::Result<()> {
             exit,
             status,
             port,
+            sync,
         } => {
             fs::create_dir_all(&folder)?;
             let state_dir = folder.join(".lil");
@@ -142,6 +143,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                 10,
                 RunMode::Foreground { status },
                 port,
+                sync,
             )
             .await?;
         }
@@ -152,6 +154,7 @@ async fn run(cli: Cli) -> io::Result<()> {
             interval_ms,
             announce_interval_secs,
             port,
+            sync,
         } => {
             run_sync(
                 folder,
@@ -161,6 +164,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                 announce_interval_secs,
                 RunMode::Background,
                 port,
+                sync,
             )
             .await?
         }
@@ -172,6 +176,7 @@ async fn run(cli: Cli) -> io::Result<()> {
             announce_interval_secs,
             status,
             port,
+            sync,
         } => {
             run_sync(
                 folder,
@@ -181,6 +186,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                 announce_interval_secs,
                 RunMode::Foreground { status },
                 port,
+                sync,
             )
             .await?
         }

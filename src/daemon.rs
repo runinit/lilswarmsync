@@ -207,6 +207,7 @@ pub async fn run_sync(
     announce_interval_secs: u64,
     run_mode: RunMode,
     port: Option<u16>,
+    opts: crate::cli::SyncOptions,
 ) -> io::Result<()> {
     let (status, record_pid) = match run_mode {
         RunMode::Background => (false, true),
@@ -218,6 +219,9 @@ pub async fn run_sync(
     fs::create_dir_all(&state_dir)?;
 
     let _daemon = DaemonGuard::acquire(&state_dir, record_pid)?;
+    if crate::entries::init_owner_tracking(!opts.no_preserve_owner) {
+        tracing::info!("syncing file ownership (running as root)");
+    }
     let started_at_ms = live::unix_ms();
     // A snapshot left by a crashed daemon is ignored by its pid anyway.
     live::remove_status_file(&state_dir);

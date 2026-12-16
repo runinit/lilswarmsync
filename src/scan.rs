@@ -29,6 +29,7 @@ pub(crate) struct ObservedFile {
     pub(crate) content_hash: [u8; 32],
     pub(crate) size: u64,
     pub(crate) mode: Option<u32>,
+    pub(crate) meta: crate::entries::FileMeta,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,6 +70,13 @@ impl ScanCache {
                 Ok(()) => self.dirty = false,
                 Err(err) => tracing::debug!("failed to save scan cache: {err}"),
             }
+        }
+    }
+
+    /// Drop one path, e.g. after a remote version was installed there.
+    pub(crate) fn forget(&mut self, relative: &str) {
+        if self.files.remove(relative).is_some() {
+            self.dirty = true;
         }
     }
 
@@ -121,6 +129,7 @@ pub(crate) fn observe_file_cached(
             content_hash,
             size: metadata.len(),
             mode: mode(&metadata),
+            meta: crate::entries::FileMeta::of_file(&metadata),
         }));
     }
     let observed = observe_file_when_stable(path, metadata, wait_for_recent)?;
@@ -215,6 +224,7 @@ fn scan_child(
                     symlink_target: Some(target),
                     size: 0,
                     mode: None,
+                    meta: crate::entries::FileMeta::default(),
                     version: placeholder_version(),
                 },
             );
@@ -233,6 +243,7 @@ fn scan_child(
                 symlink_target: None,
                 size: 0,
                 mode: file_mode,
+                meta: crate::entries::FileMeta::of_dir(&metadata),
                 version: placeholder_version(),
             },
         );
@@ -252,6 +263,7 @@ fn scan_child(
                 symlink_target: None,
                 size: observed.size,
                 mode: observed.mode,
+                meta: observed.meta,
                 version: placeholder_version(),
             },
         );
@@ -297,6 +309,7 @@ pub(crate) fn observe_file_when_stable(
                 content_hash,
                 size: after_hash.len(),
                 mode: mode(&after_hash),
+                meta: crate::entries::FileMeta::of_file(&after_hash),
             }));
         }
 

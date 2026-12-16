@@ -269,7 +269,7 @@ fn display_prefix(path: &str) -> String {
 
 fn hash_entry(entry: &Entry) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    encode_str(&mut hasher, "lil-entry-v1");
+    encode_str(&mut hasher, "lil-entry-v2");
     encode_str(&mut hasher, &entry.path);
     encode_str(&mut hasher, entry.kind.as_str());
     encode_opt_hash(&mut hasher, entry.content_hash);
@@ -278,6 +278,25 @@ fn hash_entry(entry: &Entry) -> [u8; 32] {
     encode_opt_u32(&mut hasher, entry.mode);
     hasher.update(&entry.version.lamport.to_be_bytes());
     encode_str(&mut hasher, &entry.version.origin);
+    match entry.meta.owner {
+        Some((uid, gid)) => {
+            hasher.update(&[1]);
+            hasher.update(&uid.to_be_bytes());
+            hasher.update(&gid.to_be_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    match entry.meta.mtime_ms {
+        Some(ms) => {
+            hasher.update(&[1]);
+            hasher.update(&ms.to_be_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
     *hasher.finalize().as_bytes()
 }
 

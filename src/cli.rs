@@ -3,7 +3,7 @@
 
 use crate::identity::NodeId;
 use crate::state::hex;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::io;
 use std::path::PathBuf;
 
@@ -43,6 +43,16 @@ impl Cli {
     }
 }
 
+/// Options added by the Swarm fork, shared by every command that runs the
+/// sync daemon (`start`, `watch`, `join`).
+#[derive(Args, Debug, Clone, Default)]
+pub struct SyncOptions {
+    /// Do not sync file ownership (uid/gid). Ownership is only synced when
+    /// the daemon runs as root.
+    #[arg(long)]
+    pub no_preserve_owner: bool,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Start the sync daemon in the background
@@ -64,6 +74,8 @@ pub enum Command {
         /// RPC listen port (persisted; defaults to the last used port)
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
+        #[command(flatten)]
+        sync: SyncOptions,
     },
     /// Run the sync daemon in the foreground
     Watch {
@@ -87,6 +99,8 @@ pub enum Command {
         /// RPC listen port (persisted; defaults to the last used port)
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
+        #[command(flatten)]
+        sync: SyncOptions,
     },
     /// Create a one-time join ticket and exit
     Invite {
@@ -118,6 +132,8 @@ pub enum Command {
         /// RPC listen port (persisted; defaults to the last used port)
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
+        #[command(flatten)]
+        sync: SyncOptions,
     },
     /// Remove a peer by node ID or name
     Remove {

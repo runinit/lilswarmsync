@@ -892,6 +892,7 @@ mod tests {
             symlink_target: None,
             size: 1,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: crate::state::Version {
                 lamport,
                 origin: "node-a".to_string(),

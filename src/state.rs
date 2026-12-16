@@ -22,6 +22,37 @@ pub use crate::tree::{TreeNode, entry_hash, tree_node_hash};
 
 static NEXT_RECV_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Prefix of the current `entries.bin` format. Older files have no prefix
+/// and are migrated on load (bincode cannot detect added fields itself).
+const INDEX_MAGIC: &[u8] = b"LILIDX2\0";
+
+/// `Entry` as stored by lilsync 0.5 (before `meta`).
+#[derive(Debug, Clone, serde::Deserialize)]
+struct EntryV5 {
+    path: String,
+    kind: EntryKind,
+    content_hash: Option<[u8; 32]>,
+    symlink_target: Option<String>,
+    size: u64,
+    mode: Option<u32>,
+    version: Version,
+}
+
+impl EntryV5 {
+    fn into_entry(self) -> Entry {
+        Entry {
+            path: self.path,
+            kind: self.kind,
+            content_hash: self.content_hash,
+            symlink_target: self.symlink_target,
+            size: self.size,
+            mode: self.mode,
+            version: self.version,
+            meta: crate::entries::FileMeta::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 struct LegacyEntry {
     path: String,
@@ -41,6 +72,7 @@ impl LegacyEntry {
             symlink_target: None,
             size: self.size,
             mode: self.mode,
+            meta: crate::entries::FileMeta::default(),
             version: self.version,
         }
     }
@@ -410,6 +442,9 @@ impl FolderState {
             match remote.kind {
                 EntryKind::File => {
                     self.install_remote_file(&remote, object_tmp_path.expect("checked above"))?;
+                    // The installed file may carry the origin's mtime; never
+                    // let a cached hash for the old file vouch for it.
+                    self.scan_cache.forget(&remote.path);
                 }
                 EntryKind::Dir => self.install_remote_dir(&remote)?,
                 EntryKind::Symlink => self.install_remote_symlink(&remote)?,
@@ -442,6 +477,9 @@ impl FolderState {
         let dest = self.root.join(&remote.path);
         // A synced regular file is replaced atomically by the rename.
         self.clear_for_install(&remote.path, true)?;
+        // Set times and owner on the private temp file, before it becomes
+        // visible; rename preserves both.
+        apply_file_meta(tmp_path, &remote.meta)?;
         fs::rename(tmp_path, &dest)?;
 
         #[cfg(unix)]
@@ -464,6 +502,7 @@ impl FolderState {
             Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&dest)?,
             Err(err) => return Err(err),
         }
+        apply_owner(&dest, remote.meta.owner);
         set_mode(&dest, sanitize_remote_mode(remote.mode))
     }
 
@@ -855,8 +894,8 @@ impl FolderState {
 
     pub fn save_entries(&self) {
         let path = self.root.join(STATE_DIR).join("entries.bin");
-        if let Ok(bytes) = bincode::serialize(&self.entries)
-            && let Err(err) = write_atomic(&path, &bytes)
+        if let Ok(body) = bincode::serialize(&self.entries)
+            && let Err(err) = write_atomic(&path, &[INDEX_MAGIC, &body[..]].concat())
         {
             tracing::warn!("failed to save entries index: {err}");
         }
@@ -1014,6 +1053,7 @@ impl ScanJob {
                         symlink_target: Some(target),
                         size: 0,
                         mode: None,
+                        meta: crate::entries::FileMeta::default(),
                         version: placeholder_version(),
                     }),
                     None => PathObservation::Skip,
@@ -1036,6 +1076,7 @@ impl ScanJob {
                     symlink_target: None,
                     size: observed.size,
                     mode: observed.mode,
+                    meta: observed.meta,
                     version: placeholder_version(),
                 }))
             })());
@@ -1048,6 +1089,7 @@ impl ScanJob {
                 symlink_target: None,
                 size: 0,
                 mode: mode(&metadata),
+                meta: crate::entries::FileMeta::of_dir(&metadata),
                 version: placeholder_version(),
             };
             let mut children = BTreeMap::new();
@@ -1195,8 +1237,20 @@ fn load_saved_entries(state_dir: &Path) -> io::Result<BTreeMap<String, Entry>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(err) => return Err(err),
     };
-    if let Ok(entries) = bincode::deserialize(&bytes) {
-        return Ok(entries);
+    if let Some(body) = bytes.strip_prefix(INDEX_MAGIC) {
+        return bincode::deserialize(body).map_err(|err| {
+            io::Error::other(format!(
+                "corrupt state index {}: {err} (deleting the file rebuilds it from disk, \
+                 losing deletion history)",
+                path.display()
+            ))
+        });
+    }
+    if let Ok(entries) = bincode::deserialize::<BTreeMap<String, EntryV5>>(&bytes) {
+        return Ok(entries
+            .into_iter()
+            .map(|(path, entry)| (path, entry.into_entry()))
+            .collect());
     }
     bincode::deserialize::<BTreeMap<String, LegacyEntry>>(&bytes)
         .map(|entries| {
@@ -1309,6 +1363,36 @@ fn set_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
 fn set_mode(_path: &Path, _mode: Option<u32>) -> io::Result<()> {
     Ok(())
 }
+
+/// Apply a remote file's mtime and (when tracked) owner to `path`.
+fn apply_file_meta(path: &Path, meta: &crate::entries::FileMeta) -> io::Result<()> {
+    if let Some(ms) = meta.mtime_ms {
+        let file = fs::File::options().write(true).open(path)?;
+        file.set_modified(crate::entries::ms_system_time(ms))?;
+    }
+    apply_owner(path, meta.owner);
+    Ok(())
+}
+
+/// `chown` without following symlinks. A refusal disables ownership
+/// tracking for this process instead of failing the install: an owner we
+/// cannot apply must not be observed back as a local change.
+#[cfg(unix)]
+fn apply_owner(path: &Path, owner: Option<(u32, u32)>) {
+    let Some((uid, gid)) = owner else { return };
+    if !crate::entries::owner_tracking() {
+        return;
+    }
+    if let Err(err) = std::os::unix::fs::lchown(path, Some(uid), Some(gid)) {
+        crate::entries::disable_owner_tracking(&format!(
+            "chown {} to {uid}:{gid} failed: {err}",
+            path.display()
+        ));
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_owner(_path: &Path, _owner: Option<(u32, u32)>) {}
 
 #[cfg(unix)]
 fn create_symlink(target: &str, dest: &Path) -> io::Result<()> {
@@ -1547,6 +1631,7 @@ mod tests {
             symlink_target: None,
             size: 0,
             mode: mode(&fs::metadata(tmp.path()).unwrap()),
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -1642,6 +1727,57 @@ mod tests {
     }
 
     #[test]
+    fn v5_index_is_migrated_and_rewritten_with_magic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".lil");
+        fs::create_dir_all(&state_dir).unwrap();
+        #[derive(serde::Serialize)]
+        struct V5 {
+            path: String,
+            kind: EntryKind,
+            content_hash: Option<[u8; 32]>,
+            symlink_target: Option<String>,
+            size: u64,
+            mode: Option<u32>,
+            version: Version,
+        }
+        let mut old = BTreeMap::new();
+        old.insert(
+            "a.txt".to_string(),
+            V5 {
+                path: "a.txt".into(),
+                kind: EntryKind::Tombstone,
+                content_hash: None,
+                symlink_target: None,
+                size: 0,
+                mode: None,
+                version: Version { lamport: 7, origin: "node-z".into() },
+            },
+        );
+        fs::write(state_dir.join("entries.bin"), bincode::serialize(&old).unwrap()).unwrap();
+        let loaded = load_saved_entries(&state_dir).unwrap();
+        assert_eq!(loaded["a.txt"].version.lamport, 7);
+        assert_eq!(loaded["a.txt"].meta, crate::entries::FileMeta::default());
+
+        let mut current = BTreeMap::new();
+        current.insert("a.txt".to_string(), loaded["a.txt"].clone());
+        let body = bincode::serialize(&current).unwrap();
+        fs::write(state_dir.join("entries.bin"), [INDEX_MAGIC, &body[..]].concat()).unwrap();
+        assert_eq!(load_saved_entries(&state_dir).unwrap(), current);
+    }
+
+    #[test]
+    fn owners_only_differ_when_both_are_known() {
+        use crate::entries::FileMeta;
+        let a = FileMeta { owner: Some((999, 999)), mtime_ms: Some(1) };
+        let b = FileMeta { owner: Some((0, 0)), mtime_ms: Some(2) };
+        let unknown = FileMeta { owner: None, mtime_ms: None };
+        assert!(!a.same_owner(&b));
+        assert!(a.same_owner(&unknown) && unknown.same_owner(&b));
+        assert!(a.same_owner(&FileMeta { owner: Some((999, 999)), mtime_ms: None }));
+    }
+
+    #[test]
     fn batch_apply_matches_sequential_applies() {
         let remote_entries = || {
             vec![
@@ -1652,6 +1788,7 @@ mod tests {
                     symlink_target: None,
                     size: 0,
                     mode: None,
+                    meta: crate::entries::FileMeta::default(),
                     version: Version {
                         lamport: 10,
                         origin: "node-b".to_string(),
@@ -1664,6 +1801,7 @@ mod tests {
                     symlink_target: None,
                     size: 0,
                     mode: None,
+                    meta: crate::entries::FileMeta::default(),
                     version: Version {
                         lamport: 11,
                         origin: "node-b".to_string(),
@@ -1676,6 +1814,13 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             fs::create_dir(tmp.path().join("sub")).unwrap();
             fs::write(tmp.path().join("sub/a.txt"), "local").unwrap();
+            // mtime is part of the entry hash; pin it so both folders match.
+            fs::File::options()
+                .write(true)
+                .open(tmp.path().join("sub/a.txt"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+                .unwrap();
             let state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
             (tmp, state)
         };
@@ -1714,6 +1859,7 @@ mod tests {
             symlink_target: None,
             size: 6,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport,
                 origin: "node-b".to_string(),
@@ -1768,6 +1914,7 @@ mod tests {
             symlink_target: Some("target.txt".to_string()),
             size: 0,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -1799,6 +1946,7 @@ mod tests {
             symlink_target: None,
             size: bytes.len() as u64,
             mode: Some(0o6755),
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -1837,6 +1985,7 @@ mod tests {
             symlink_target: None,
             size: 0,
             mode: Some(0o40755),
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -1871,6 +2020,7 @@ mod tests {
             symlink_target: None,
             size: 0,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -1907,6 +2057,7 @@ mod tests {
             symlink_target: Some("../outside.txt".to_string()),
             size: 0,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -1960,6 +2111,7 @@ mod tests {
             symlink_target: None,
             size: bytes.len() as u64,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -1990,6 +2142,7 @@ mod tests {
             symlink_target: None,
             size: 100,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -2030,6 +2183,7 @@ mod tests {
             symlink_target: None,
             size: bytes.len() as u64,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -2069,6 +2223,7 @@ mod tests {
             symlink_target: None,
             size: 0,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -2093,6 +2248,7 @@ mod tests {
             symlink_target: None,
             size: bytes.len() as u64,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -2121,6 +2277,7 @@ mod tests {
             symlink_target: None,
             size: 0,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -2151,6 +2308,7 @@ mod tests {
                 symlink_target: None,
                 size: 0,
                 mode: None,
+                meta: crate::entries::FileMeta::default(),
                 version: Version {
                     lamport: 10,
                     origin: "node-b".to_string(),
@@ -2173,6 +2331,7 @@ mod tests {
             symlink_target: None,
             size: 0,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
                 origin: "node-b".to_string(),
@@ -2394,6 +2553,7 @@ mod tests {
             symlink_target: None,
             size: 0,
             mode: None,
+            meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport,
                 origin: "node-b".to_string(),
