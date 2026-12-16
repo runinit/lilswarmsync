@@ -445,11 +445,18 @@ async fn fetch_object_once(
             hex(content_hash),
             entry.path
         );
-        let result = rpc
-            .get_object_to_file(peer, content_hash, expected_size, &shared_tmp_path)
-            .await
-            .map(|_| shared_tmp_path)
-            .map_err(|err| err.to_string());
+        let result = download_object(
+            &rpc,
+            &state,
+            peer,
+            content_hash,
+            expected_size,
+            entry,
+            &shared_tmp_path,
+        )
+        .await
+        .map(|_| shared_tmp_path)
+        .map_err(|err| err.to_string());
         {
             let mut state = slot.state.lock().expect("download slot poisoned");
             state.result = Some(result);
@@ -480,6 +487,46 @@ async fn fetch_object_once(
         let _ = tokio::fs::remove_file(&own_tmp_path).await;
     }
     materialized.map(|_| Some(own_tmp_path))
+}
+
+/// Fetch an object into `dest`, as a delta against the local copy of the
+/// same path when there is one worth using, otherwise in full.
+async fn download_object(
+    rpc: &RpcClient,
+    state: &Arc<RwLock<FolderState>>,
+    peer: NodeId,
+    content_hash: [u8; 32],
+    expected_size: u64,
+    entry: &crate::state::Entry,
+    dest: &PathBuf,
+) -> io::Result<()> {
+    if expected_size >= crate::delta::DELTA_MIN_SIZE {
+        let basis = state.read().await.delta_basis(&entry.path);
+        if let Some(basis) = basis {
+            match rpc
+                .get_object_delta(peer, content_hash, expected_size, &basis, dest)
+                .await
+            {
+                Ok(stats) => {
+                    tracing::info!(
+                        "delta path={} size={} reused={} fetched={} chunks={}",
+                        entry.path,
+                        stats.size,
+                        stats.reused_bytes,
+                        stats.fetched_bytes,
+                        stats.chunks
+                    );
+                    return Ok(());
+                }
+                Err(err) => tracing::debug!(
+                    "delta transfer of {} failed, falling back to full: {err}",
+                    entry.path
+                ),
+            }
+        }
+    }
+    rpc.get_object_to_file(peer, content_hash, expected_size, dest)
+        .await
 }
 
 async fn materialize_shared_object(

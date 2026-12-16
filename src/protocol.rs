@@ -2,6 +2,7 @@
 //! wire protocol between RPC client and server (join, tree queries, file
 //! transfer, peer list, gossip announce).
 
+use crate::delta::ChunkParams;
 use crate::group::MemberEntry;
 use crate::message::GossipMessage;
 use crate::state::{Entry, TreeNode};
@@ -31,6 +32,19 @@ pub enum RequestMessage {
     GetObject {
         request_id: u64,
         content_hash: [u8; 32],
+    },
+    /// Ask for an object's content-defined chunk list (delta transfer).
+    /// Answered by `ChunkListHeader` followed by `count` raw chunk records.
+    GetChunkList {
+        request_id: u64,
+        content_hash: [u8; 32],
+    },
+    /// Ask for byte ranges of an object, ascending and non-overlapping.
+    /// Answered by `ChunksHeader` followed by the bytes of every range.
+    GetChunks {
+        request_id: u64,
+        content_hash: [u8; 32],
+        ranges: Vec<(u64, u64)>,
     },
     Announce {
         request_id: u64,
@@ -72,6 +86,16 @@ pub enum ResponseMessage {
     ObjectHeader {
         request_id: u64,
         size: u64,
+    },
+    ChunkListHeader {
+        request_id: u64,
+        size: u64,
+        params: ChunkParams,
+        count: u64,
+    },
+    ChunksHeader {
+        request_id: u64,
+        total: u64,
     },
     Error {
         request_id: u64,

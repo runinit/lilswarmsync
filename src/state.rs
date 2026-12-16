@@ -284,6 +284,15 @@ impl FolderState {
         false
     }
 
+    /// The local file to use as the basis for a delta transfer of `path`:
+    /// whatever regular, non-empty file is there now. Its content is never
+    /// trusted, only reused where its chunk hashes match the sender's.
+    pub fn delta_basis(&self, path: &str) -> Option<PathBuf> {
+        let abs = self.root.join(path);
+        let meta = fs::symlink_metadata(&abs).ok()?;
+        (meta.is_file() && meta.len() > 0).then_some(abs)
+    }
+
     pub fn tmp_recv_path(&self, entry: &Entry) -> PathBuf {
         let id = NEXT_RECV_ID.fetch_add(1, AtomicOrdering::Relaxed);
         // Hash the entry path instead of embedding it verbatim: a long

@@ -2,6 +2,7 @@
 //! requests (root, node, entry, object, peers, join, announce); the client
 //! drives sync and gossip on behalf of the daemon.
 
+use crate::delta::{self, ChunkCache, ChunkParams, Plan, Source};
 use crate::endpoints::AddressBook;
 use crate::group::{self, GroupState, MemberEntry};
 use crate::identity::{Identity, NodeId};
@@ -15,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, Semaphore, mpsc};
 use tokio::time::{Duration, Instant, timeout};
@@ -40,6 +41,15 @@ const MAX_INBOUND_CONNECTIONS: usize = 256;
 const MAX_NON_MEMBER_REQUEST_BYTES: usize = 4096;
 
 const POOL_SIZE: usize = crate::sync::MAX_CONCURRENT_FETCHES;
+
+/// Most ranges a receiver will request in one `GetChunks`; beyond this the
+/// request JSON gets large and a full transfer is cheaper anyway.
+const MAX_DELTA_RANGES: usize = 100_000;
+
+/// Chunk lists served recently, shared by every connection. Keyed by
+/// content hash, so it is valid regardless of which path holds the object.
+static CHUNK_CACHE: std::sync::LazyLock<ChunkCache> =
+    std::sync::LazyLock::new(|| ChunkCache::new(64));
 
 struct ConnPool {
     idle: Mutex<HashMap<NodeId, VecDeque<(NoiseConnection, Instant)>>>,
@@ -254,6 +264,148 @@ impl RpcClient {
         result
     }
 
+    /// Send a streaming request, preferring a pooled connection and
+    /// retrying once on a fresh one if the pooled connection is stale.
+    async fn open_stream(
+        &self,
+        peer: NodeId,
+        request: &RequestMessage,
+    ) -> io::Result<(NoiseConnection, ResponseMessage)> {
+        if let Some(mut pooled) = self.pool.checkout(peer) {
+            match request_object_header(peer, &mut pooled, request).await {
+                Ok(header) => return Ok((pooled, header)),
+                Err(err) => tracing::debug!("pooled connection to {peer} stale, retrying: {err}"),
+            }
+        }
+        let mut conn = self.connect(peer).await?;
+        let header = request_object_header(peer, &mut conn, request).await?;
+        Ok((conn, header))
+    }
+
+    /// Rebuild object `content_hash` into `dest`, reusing chunks of the
+    /// local `basis` file and fetching only the ranges it lacks. The result
+    /// is verified chunk by chunk and as a whole; on any error the caller
+    /// should fall back to `get_object_to_file`.
+    pub async fn get_object_delta(
+        &self,
+        peer: NodeId,
+        content_hash: [u8; 32],
+        expected_size: u64,
+        basis: &Path,
+        dest: &Path,
+    ) -> io::Result<DeltaStats> {
+        let result = self
+            .get_object_delta_inner(peer, content_hash, expected_size, basis, dest)
+            .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(dest).await;
+        }
+        result
+    }
+
+    async fn get_object_delta_inner(
+        &self,
+        peer: NodeId,
+        content_hash: [u8; 32],
+        expected_size: u64,
+        basis: &Path,
+        dest: &Path,
+    ) -> io::Result<DeltaStats> {
+        let request_id = next_request_id();
+        let request = RequestMessage::GetChunkList {
+            request_id,
+            content_hash,
+        };
+        let (mut conn, header) = self.open_stream(peer, &request).await?;
+        let (size, params, count) = match header {
+            ResponseMessage::ChunkListHeader {
+                request_id: actual,
+                size,
+                params,
+                count,
+            } if actual == request_id => (size, params.validate()?, count),
+            ResponseMessage::Error {
+                request_id: actual,
+                message,
+            } if actual == request_id => {
+                self.pool.checkin(peer, conn);
+                return Err(io::Error::other(message));
+            }
+            response => {
+                return Err(io::Error::other(format!(
+                    "unexpected GetChunkList response from {peer}: {response:?}"
+                )));
+            }
+        };
+        if size != expected_size {
+            return Err(io::Error::other(format!(
+                "object size mismatch from {peer}: expected {expected_size}, got {size}"
+            )));
+        }
+        if count > params.max_chunks(size) || count > delta::MAX_CHUNKS {
+            return Err(io::Error::other(format!("implausible chunk count {count} from {peer}")));
+        }
+        let mut records = vec![0_u8; count as usize * delta::CHUNK_RECORD_BYTES];
+        rpc_timeout(
+            OBJECT_READ_IDLE_TIMEOUT,
+            "chunk list transfer",
+            peer,
+            conn.recv_plain_exact(&mut records),
+        )
+        .await?;
+        let target = delta::decode_records(&records)?;
+        delta::validate_list(&target, params, size)?;
+
+        let basis_path = basis.to_path_buf();
+        let basis_list =
+            tokio::task::spawn_blocking(move || delta::chunk_file(&basis_path, params))
+                .await
+                .map_err(io::Error::other)??;
+        let plan = delta::plan(&target, &basis_list);
+        if plan.remote_ranges.len() > MAX_DELTA_RANGES {
+            self.pool.checkin(peer, conn);
+            return Err(io::Error::other("delta too fragmented; using full transfer"));
+        }
+
+        if !plan.remote_ranges.is_empty() {
+            let request_id = next_request_id();
+            let request = RequestMessage::GetChunks {
+                request_id,
+                content_hash,
+                ranges: plan.remote_ranges.clone(),
+            };
+            match request_object_header(peer, &mut conn, &request).await? {
+                ResponseMessage::ChunksHeader {
+                    request_id: actual,
+                    total,
+                } if actual == request_id && total == plan.fetch_bytes => {}
+                ResponseMessage::Error {
+                    request_id: actual,
+                    message,
+                } if actual == request_id => {
+                    self.pool.checkin(peer, conn);
+                    return Err(io::Error::other(message));
+                }
+                response => {
+                    return Err(io::Error::other(format!(
+                        "unexpected GetChunks response from {peer}: {response:?}"
+                    )));
+                }
+            }
+        }
+
+        // From here the connection carries exactly `fetch_bytes` of range
+        // data. Any error below abandons it (it is not returned to the pool).
+        rebuild(peer, &mut conn, &plan, basis, dest, content_hash).await?;
+        self.pool.checkin(peer, conn);
+        Ok(DeltaStats {
+            size,
+            reused_bytes: plan.reused_bytes,
+            fetched_bytes: plan.fetch_bytes,
+            chunks: target.len(),
+        })
+    }
+
     pub async fn join_group(
         &self,
         peer: NodeId,
@@ -398,6 +550,71 @@ impl RpcClient {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaStats {
+    pub size: u64,
+    pub reused_bytes: u64,
+    pub fetched_bytes: u64,
+    pub chunks: usize,
+}
+
+/// Write the target object to `dest` following `plan`: local chunks are
+/// read from `basis`, remote chunks from `conn` in file order. Each chunk
+/// and the whole file are checked against the sender's hashes.
+async fn rebuild(
+    peer: NodeId,
+    conn: &mut NoiseConnection,
+    plan: &Plan,
+    basis: &Path,
+    dest: &Path,
+    content_hash: [u8; 32],
+) -> io::Result<()> {
+    let mut out = tokio::io::BufWriter::with_capacity(
+        1024 * 1024,
+        tokio::fs::File::create(dest).await?,
+    );
+    let mut basis = tokio::fs::File::open(basis).await?;
+    let mut whole = blake3::Hasher::new();
+    let mut buf = Vec::new();
+    for (chunk, source) in &plan.steps {
+        buf.resize(chunk.len as usize, 0);
+        match source {
+            Source::Local { basis_offset } => {
+                basis.seek(io::SeekFrom::Start(*basis_offset)).await?;
+                basis.read_exact(&mut buf).await?;
+            }
+            Source::Remote => {
+                rpc_timeout(
+                    OBJECT_READ_IDLE_TIMEOUT,
+                    "chunk transfer",
+                    peer,
+                    conn.recv_plain_exact(&mut buf),
+                )
+                .await?;
+            }
+        }
+        if *blake3::hash(&buf).as_bytes() != chunk.hash {
+            return Err(io::Error::other(match source {
+                Source::Local { .. } => "local basis changed during delta transfer",
+                Source::Remote => "remote chunk hash mismatch",
+            }));
+        }
+        whole.update(&buf);
+        out.write_all(&buf).await?;
+    }
+    out.flush().await?;
+    out.into_inner().sync_all().await?;
+    let actual = *whole.finalize().as_bytes();
+    if actual != content_hash {
+        return Err(io::Error::other(format!(
+            "rebuilt object hash mismatch: expected {}, got {}",
+            hex(content_hash),
+            hex(actual)
+        )));
+    }
+    Ok(())
+}
+
 async fn request_object_header(
     peer: NodeId,
     conn: &mut NoiseConnection,
@@ -506,6 +723,21 @@ async fn handle_connection(
         } = request
         {
             handle_get_object(&mut conn, request_id, content_hash, peer, &state, &group).await?;
+        } else if let RequestMessage::GetChunkList {
+            request_id,
+            content_hash,
+        } = request
+        {
+            handle_get_chunk_list(&mut conn, request_id, content_hash, peer, &state, &group)
+                .await?;
+        } else if let RequestMessage::GetChunks {
+            request_id,
+            content_hash,
+            ranges,
+        } = request
+        {
+            handle_get_chunks(&mut conn, request_id, content_hash, ranges, peer, &state, &group)
+                .await?;
         } else {
             let response = handle_request(
                 request,
@@ -590,6 +822,171 @@ async fn handle_get_object(
                 hex(content_hash)
             ),
         ));
+    }
+    Ok(())
+}
+
+/// Look up a live object for a member, or send the error response.
+async fn member_object(
+    conn: &mut NoiseConnection,
+    request_id: u64,
+    content_hash: [u8; 32],
+    peer: NodeId,
+    state: &Arc<RwLock<FolderState>>,
+    group: &Arc<RwLock<GroupState>>,
+) -> io::Result<Option<(PathBuf, u64)>> {
+    let message = if !group.read().await.is_active_member(&peer) {
+        "peer is not a group member".to_string()
+    } else if let Some(object) = state.read().await.object_file(content_hash) {
+        return Ok(Some(object));
+    } else {
+        format!("object {} not found", hex(content_hash))
+    };
+    conn.send_json(&ResponseMessage::Error {
+        request_id,
+        message,
+    })
+    .await?;
+    Ok(None)
+}
+
+async fn handle_get_chunk_list(
+    conn: &mut NoiseConnection,
+    request_id: u64,
+    content_hash: [u8; 32],
+    peer: NodeId,
+    state: &Arc<RwLock<FolderState>>,
+    group: &Arc<RwLock<GroupState>>,
+) -> io::Result<()> {
+    let Some((path, expected_size)) =
+        member_object(conn, request_id, content_hash, peer, state, group).await?
+    else {
+        return Ok(());
+    };
+    let params = ChunkParams::for_size(expected_size);
+    let list = match CHUNK_CACHE.get(content_hash, params) {
+        Some(list) => list,
+        None => {
+            let chunked = tokio::task::spawn_blocking(move || delta::chunk_file(&path, params))
+                .await
+                .map_err(io::Error::other)?;
+            match chunked {
+                // The file may have changed since it was indexed; never
+                // describe content that does not match the requested hash.
+                Ok(list) if list.file_hash == content_hash && list.size == expected_size => {
+                    let list = Arc::new(list);
+                    CHUNK_CACHE.insert(content_hash, Arc::clone(&list));
+                    list
+                }
+                Ok(_) => {
+                    conn.send_json(&ResponseMessage::Error {
+                        request_id,
+                        message: format!("object {} changed on disk", hex(content_hash)),
+                    })
+                    .await?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    conn.send_json(&ResponseMessage::Error {
+                        request_id,
+                        message: format!("chunk object {}: {err}", hex(content_hash)),
+                    })
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
+    };
+
+    conn.send_json(&ResponseMessage::ChunkListHeader {
+        request_id,
+        size: list.size,
+        params: list.params,
+        count: list.chunks.len() as u64,
+    })
+    .await?;
+    let records = delta::encode_records(&list.chunks);
+    let per_frame = max_plaintext_chunk() / delta::CHUNK_RECORD_BYTES * delta::CHUNK_RECORD_BYTES;
+    for frame in records.chunks(per_frame) {
+        conn.send_plain_chunk(frame).await?;
+    }
+    Ok(())
+}
+
+fn validate_ranges(ranges: &[(u64, u64)], size: u64) -> Result<u64, String> {
+    if ranges.len() > MAX_DELTA_RANGES {
+        return Err(format!("too many ranges: {}", ranges.len()));
+    }
+    let mut next_free = 0u64;
+    let mut total = 0u64;
+    for &(offset, len) in ranges {
+        let end = offset.checked_add(len).ok_or("range overflows")?;
+        if len == 0 || offset < next_free || end > size {
+            return Err(format!("invalid range {offset}+{len} for {size}-byte object"));
+        }
+        next_free = end;
+        total += len;
+    }
+    Ok(total)
+}
+
+async fn handle_get_chunks(
+    conn: &mut NoiseConnection,
+    request_id: u64,
+    content_hash: [u8; 32],
+    ranges: Vec<(u64, u64)>,
+    peer: NodeId,
+    state: &Arc<RwLock<FolderState>>,
+    group: &Arc<RwLock<GroupState>>,
+) -> io::Result<()> {
+    let Some((path, expected_size)) =
+        member_object(conn, request_id, content_hash, peer, state, group).await?
+    else {
+        return Ok(());
+    };
+    let total = match validate_ranges(&ranges, expected_size) {
+        Ok(total) => total,
+        Err(message) => {
+            conn.send_json(&ResponseMessage::Error {
+                request_id,
+                message,
+            })
+            .await?;
+            return Ok(());
+        }
+    };
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|err| io::Error::other(format!("open {}: {err}", path.display())))?;
+    if file.metadata().await?.len() != expected_size {
+        conn.send_json(&ResponseMessage::Error {
+            request_id,
+            message: format!("object {} changed before transfer", hex(content_hash)),
+        })
+        .await?;
+        return Ok(());
+    }
+    conn.send_json(&ResponseMessage::ChunksHeader { request_id, total })
+        .await?;
+    // Exactly `total` bytes follow. If the file shrinks underneath us, fail
+    // the connection rather than desynchronising it; the receiver verifies
+    // every chunk hash, so changed bytes are caught there.
+    let mut buf = vec![0_u8; max_plaintext_chunk()];
+    for (offset, len) in ranges {
+        file.seek(io::SeekFrom::Start(offset)).await?;
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("object {} shrank during transfer", hex(content_hash)),
+                ));
+            }
+            conn.send_plain_chunk(&buf[..n]).await?;
+            remaining -= n as u64;
+        }
     }
     Ok(())
 }
@@ -749,7 +1146,9 @@ async fn handle_request(
             });
             ResponseMessage::Ok { request_id }
         }
-        RequestMessage::GetObject { .. } => unreachable!("handled before handle_request"),
+        RequestMessage::GetObject { .. }
+        | RequestMessage::GetChunkList { .. }
+        | RequestMessage::GetChunks { .. } => unreachable!("handled before handle_request"),
     }
 }
 
@@ -813,6 +1212,16 @@ async fn rpc_timeout<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_ranges_rejects_bad_requests() {
+        assert_eq!(validate_ranges(&[(0, 10), (20, 5)], 100), Ok(15));
+        assert!(validate_ranges(&[(0, 0)], 100).is_err(), "empty range");
+        assert!(validate_ranges(&[(90, 20)], 100).is_err(), "past end");
+        assert!(validate_ranges(&[(20, 5), (0, 10)], 100).is_err(), "unordered");
+        assert!(validate_ranges(&[(0, 10), (5, 10)], 100).is_err(), "overlapping");
+        assert!(validate_ranges(&[(u64::MAX, 2)], 100).is_err(), "overflow");
+    }
 
     #[tokio::test]
     async fn rpc_timeout_returns_timed_out_error() {

@@ -4,6 +4,7 @@
 mod cli;
 mod commands;
 mod daemon;
+mod delta;
 mod endpoints;
 mod entries;
 mod group;
