@@ -32,6 +32,7 @@ impl Cli {
                 | Command::Flush { .. }
                 | Command::Wait { .. }
                 | Command::Rescan { .. }
+                | Command::Keygen
         )
     }
 
@@ -54,8 +55,18 @@ impl Cli {
 pub struct SyncOptions {
     /// Do not sync file ownership (uid/gid). Ownership is only synced when
     /// the daemon runs as root.
-    #[arg(long)]
+    #[arg(long, env = "LILSYNC_NO_PRESERVE_OWNER")]
     pub no_preserve_owner: bool,
+    /// Shared secret file (e.g. a Docker secret). Any node holding the same
+    /// key is admitted without an invite ticket; see `lilsync keygen`.
+    #[arg(long, value_name = "FILE", env = "LILSYNC_GROUP_KEY_FILE")]
+    pub group_key_file: Option<PathBuf>,
+    /// host:port of other nodes to join through with the group key
+    /// (repeatable or comma-separated). DNS names are re-resolved every
+    /// round and every address is tried, so `tasks.<service>:<port>` finds
+    /// all tasks of a Swarm service.
+    #[arg(long, value_name = "HOST:PORT", env = "LILSYNC_SEEDS", value_delimiter = ',')]
+    pub seed: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -162,6 +173,8 @@ pub enum Command {
         /// Folder whose daemon to stop
         folder: PathBuf,
     },
+    /// Print a new random group key (for --group-key-file)
+    Keygen,
     /// Rescan now and wait until peers hold this node's state (exit 1 on
     /// timeout). Run before a container stops or a task moves.
     Flush {

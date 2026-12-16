@@ -9,6 +9,7 @@ mod delta;
 mod endpoints;
 mod entries;
 mod group;
+mod groupkey;
 mod identity;
 mod ignore;
 mod live;
@@ -137,6 +138,10 @@ async fn run(cli: Cli) -> io::Result<()> {
                 timeout_ms: timeout_secs.saturating_mul(1000),
             };
             return control_cmd(&folder, &request).await;
+        }
+        Command::Keygen => {
+            println!("{}", groupkey::generate()?);
+            return Ok(());
         }
         Command::Rescan { folder } => {
             return control_cmd(&folder, &control::ControlRequest::Rescan).await;

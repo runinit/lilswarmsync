@@ -222,6 +222,13 @@ pub async fn run_sync(
     if crate::entries::init_owner_tracking(!opts.no_preserve_owner) {
         tracing::info!("syncing file ownership (running as root)");
     }
+    let group_key = match &opts.group_key_file {
+        Some(path) => Some(Arc::new(crate::groupkey::GroupKey::load(path)?)),
+        None => None,
+    };
+    if group_key.is_none() && !opts.seed.is_empty() {
+        return Err(io::Error::other("--seed requires --group-key-file"));
+    }
     let started_at_ms = live::unix_ms();
     // A snapshot left by a crashed daemon is ignored by its pid anyway.
     live::remove_status_file(&state_dir);
@@ -270,12 +277,27 @@ pub async fn run_sync(
         Arc::clone(&state),
         Arc::clone(&group),
         invites_path,
-        rpc_event_tx,
+        rpc_event_tx.clone(),
         requested_port,
+        group_key.clone(),
     )
     .await?;
     endpoints::save_port(&state_dir, rpc_port)?;
     let rpc_client = RpcClient::new(Arc::clone(&identity), Arc::clone(&address_book));
+    if let Some(key) = &group_key {
+        tracing::info!("group key loaded; {} seed(s)", opts.seed.len());
+        if !opts.seed.is_empty() {
+            tokio::spawn(key_join_loop(
+                rpc_client.clone(),
+                Arc::clone(key),
+                opts.seed.clone(),
+                Arc::clone(&group),
+                Arc::clone(&address_book),
+                state_dir.clone(),
+                rpc_event_tx,
+            ));
+        }
+    }
     let shared = DaemonShared {
         state: Arc::clone(&state),
         group: Arc::clone(&group),
@@ -458,6 +480,91 @@ pub async fn run_sync(
             }
         }
     }
+}
+
+/// How often seeds are re-resolved and unknown addresses tried.
+const KEY_JOIN_INTERVAL: Duration = Duration::from_secs(30);
+const KEY_JOIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Keep joining through the seed list with the group key: resolve every
+/// seed, skip addresses that already belong to an active member (or to this
+/// node), and key-join the rest. Joins are idempotent and ledgers merge by
+/// Lamport clock, so nodes that start at the same time converge.
+async fn key_join_loop(
+    rpc: RpcClient,
+    key: Arc<crate::groupkey::GroupKey>,
+    seeds: Vec<String>,
+    group: Arc<RwLock<GroupState>>,
+    address_book: AddressBook,
+    state_dir: PathBuf,
+    events: mpsc::UnboundedSender<rpc::RpcEvent>,
+) {
+    let mut own_addrs = std::collections::HashSet::new();
+    loop {
+        for seed in &seeds {
+            let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host(seed.as_str()).await {
+                Ok(addrs) => addrs.collect(),
+                Err(err) => {
+                    tracing::debug!("seed {seed} did not resolve: {err}");
+                    continue;
+                }
+            };
+            for addr in addrs {
+                if own_addrs.contains(&addr) || known_member_addr(&group, &address_book, addr).await {
+                    continue;
+                }
+                match tokio::time::timeout(KEY_JOIN_ATTEMPT_TIMEOUT, rpc.key_join_endpoint(addr, &key))
+                    .await
+                {
+                    Ok(Ok(None)) => {
+                        own_addrs.insert(addr);
+                    }
+                    Ok(Ok(Some((peer, members)))) => {
+                        let endpoint = endpoints::format_endpoint(addr.ip(), addr.port());
+                        endpoints::merge_peer_endpoints(&address_book, peer, Some(endpoint), &[], None)
+                            .await;
+                        let book = address_book.read().await.clone();
+                        if let Err(err) = endpoints::save_address_book(&state_dir, &book) {
+                            tracing::warn!("could not save endpoints: {err}");
+                        }
+                        let merged = {
+                            let mut group = group.write().await;
+                            let merge = group.merge_members(members);
+                            let added = group.add_active_peer(peer);
+                            match (merge, added) {
+                                (Ok(merge), Ok(added)) => Ok(merge.changed || added),
+                                (Err(err), _) | (_, Err(err)) => Err(err),
+                            }
+                        };
+                        match merged {
+                            Ok(true) => {
+                                tracing::info!("joined group via seed {seed} ({addr}) peer={peer}");
+                                let _ = events.send(rpc::RpcEvent::PeerJoined { peer });
+                            }
+                            Ok(false) => {}
+                            Err(err) => tracing::warn!("could not record members from {peer}: {err}"),
+                        }
+                    }
+                    Ok(Err(err)) => tracing::debug!("key join via {seed} ({addr}) failed: {err}"),
+                    Err(_) => tracing::debug!("key join via {seed} ({addr}) timed out"),
+                }
+            }
+        }
+        tokio::time::sleep(KEY_JOIN_INTERVAL).await;
+    }
+}
+
+async fn known_member_addr(
+    group: &Arc<RwLock<GroupState>>,
+    address_book: &AddressBook,
+    addr: std::net::SocketAddr,
+) -> bool {
+    let endpoint = endpoints::format_endpoint(addr.ip(), addr.port());
+    let active = group.read().await.active_peers();
+    let book = address_book.read().await;
+    active
+        .iter()
+        .any(|peer| book.get(peer).is_some_and(|info| info.endpoints.contains(&endpoint)))
 }
 
 async fn shutdown_signal() {

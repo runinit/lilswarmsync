@@ -5,6 +5,7 @@
 use crate::delta::{self, ChunkCache, ChunkParams, Plan, Source};
 use crate::endpoints::AddressBook;
 use crate::group::{self, GroupState, MemberEntry};
+use crate::groupkey::GroupKey;
 use crate::identity::{Identity, NodeId};
 use crate::protocol::{RequestMessage, ResponseMessage};
 use crate::state::{Entry, FolderState, TreeNode, hex};
@@ -406,6 +407,58 @@ impl RpcClient {
         })
     }
 
+    /// Dial `addr` directly (it need not be a known peer), prove the group
+    /// key, and check the responder's proof. Returns `None` when `addr` is
+    /// this node itself (seed lists usually include every task).
+    pub async fn key_join_endpoint(
+        &self,
+        addr: SocketAddr,
+        key: &GroupKey,
+    ) -> io::Result<Option<(NodeId, Vec<MemberEntry>)>> {
+        let local = self.identity.node_id();
+        let endpoint = addr.to_string();
+        let mut conn = timeout(CONNECT_TIMEOUT, NoiseConnection::connect(&endpoint, &self.identity))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {endpoint}")))??;
+        let peer = conn.peer();
+        if peer == local {
+            return Ok(None);
+        }
+        let request_id = next_request_id();
+        let request = RequestMessage::KeyJoin {
+            request_id,
+            joiner_id: local.to_string(),
+            proof: key.join_proof(&local, &peer),
+        };
+        let response: ResponseMessage = rpc_timeout(REQUEST_TIMEOUT, "key join", peer, async {
+            conn.send_json(&request).await?;
+            conn.recv_json().await
+        })
+        .await?;
+        match response {
+            ResponseMessage::KeyJoinAccepted {
+                request_id: actual,
+                members,
+                proof,
+            } if actual == request_id => {
+                if !key.verify_accept(&proof, &local, &peer) {
+                    return Err(io::Error::other(format!(
+                        "{peer} at {endpoint} did not prove the group key"
+                    )));
+                }
+                self.pool.checkin(peer, conn);
+                Ok(Some((peer, members)))
+            }
+            ResponseMessage::JoinRejected {
+                request_id: actual,
+                reason,
+            } if actual == request_id => Err(io::Error::other(reason)),
+            response => Err(io::Error::other(format!(
+                "unexpected KeyJoin response from {peer}: {response:?}"
+            ))),
+        }
+    }
+
     pub async fn join_group(
         &self,
         peer: NodeId,
@@ -634,6 +687,7 @@ pub async fn spawn_server(
     invites_path: PathBuf,
     events: mpsc::UnboundedSender<RpcEvent>,
     port: u16,
+    group_key: Option<Arc<GroupKey>>,
 ) -> io::Result<(u16, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await.map_err(|err| {
         io::Error::new(
@@ -663,11 +717,20 @@ pub async fn spawn_server(
             let group = Arc::clone(&group);
             let invites_path = invites_path.clone();
             let events = events.clone();
+            let group_key = group_key.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                if let Err(err) =
-                    handle_connection(stream, addr, identity, state, group, invites_path, events)
-                        .await
+                if let Err(err) = handle_connection(
+                    stream,
+                    addr,
+                    identity,
+                    state,
+                    group,
+                    invites_path,
+                    events,
+                    group_key,
+                )
+                .await
                 {
                     if matches!(
                         err.kind(),
@@ -694,8 +757,10 @@ async fn handle_connection(
     group: Arc<RwLock<GroupState>>,
     invites_path: PathBuf,
     events: mpsc::UnboundedSender<RpcEvent>,
+    group_key: Option<Arc<GroupKey>>,
 ) -> io::Result<()> {
     let mut conn = NoiseConnection::accept(stream, &identity).await?;
+    let local_id = identity.node_id();
     let peer = conn.peer();
     tracing::debug!("incoming rpc peer={peer} addr={addr}");
     loop {
@@ -747,6 +812,7 @@ async fn handle_connection(
                 &group,
                 &invites_path,
                 &events,
+                (local_id, group_key.as_deref()),
             )
             .await;
             conn.send_json(&response).await?;
@@ -1029,8 +1095,45 @@ async fn handle_request(
     group: &Arc<RwLock<GroupState>>,
     invites_path: &Path,
     events: &mpsc::UnboundedSender<RpcEvent>,
+    (local_id, group_key): (NodeId, Option<&GroupKey>),
 ) -> ResponseMessage {
     match request {
+        RequestMessage::KeyJoin {
+            request_id,
+            joiner_id,
+            proof,
+        } => {
+            let Some(key) = group_key else {
+                return ResponseMessage::JoinRejected {
+                    request_id,
+                    reason: "this node does not accept group-key joins".to_string(),
+                };
+            };
+            if joiner_id != peer.to_string() || !key.verify_join(&proof, &peer, &local_id) {
+                tracing::warn!("rejected group-key join from {peer} at {source_ip}: bad proof");
+                return ResponseMessage::JoinRejected {
+                    request_id,
+                    reason: "group key proof rejected".to_string(),
+                };
+            }
+            let mut group = group.write().await;
+            match group.add_active_peer(peer) {
+                Ok(added) => {
+                    if added {
+                        let _ = events.send(RpcEvent::PeerJoined { peer });
+                    }
+                    ResponseMessage::KeyJoinAccepted {
+                        request_id,
+                        members: group.members(),
+                        proof: key.accept_proof(&peer, &local_id),
+                    }
+                }
+                Err(err) => ResponseMessage::JoinRejected {
+                    request_id,
+                    reason: format!("could not add peer: {err}"),
+                },
+            }
+        }
         RequestMessage::Join {
             request_id,
             secret,

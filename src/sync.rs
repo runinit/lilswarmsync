@@ -755,6 +755,7 @@ mod tests {
                 state_dir.join("invites.json"),
                 events,
                 0,
+                None,
             )
             .await
             .unwrap();

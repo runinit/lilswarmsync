@@ -15,6 +15,12 @@ pub enum RequestMessage {
         secret: String,
         joiner_id: String,
     },
+    /// Join by proving possession of the shared group key (see groupkey.rs).
+    KeyJoin {
+        request_id: u64,
+        joiner_id: String,
+        proof: String,
+    },
     GetRoot {
         request_id: u64,
     },
@@ -64,6 +70,11 @@ pub enum ResponseMessage {
     JoinRejected {
         request_id: u64,
         reason: String,
+    },
+    KeyJoinAccepted {
+        request_id: u64,
+        members: Vec<MemberEntry>,
+        proof: String,
     },
     Root {
         request_id: u64,
