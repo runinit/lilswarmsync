@@ -498,7 +498,7 @@ async fn download_object(
     content_hash: [u8; 32],
     expected_size: u64,
     entry: &crate::state::Entry,
-    dest: &PathBuf,
+    dest: &std::path::Path,
 ) -> io::Result<()> {
     if expected_size >= crate::delta::DELTA_MIN_SIZE {
         let basis = state.read().await.delta_basis(&entry.path);

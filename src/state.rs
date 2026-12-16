@@ -1751,10 +1751,17 @@ mod tests {
                 symlink_target: None,
                 size: 0,
                 mode: None,
-                version: Version { lamport: 7, origin: "node-z".into() },
+                version: Version {
+                    lamport: 7,
+                    origin: "node-z".into(),
+                },
             },
         );
-        fs::write(state_dir.join("entries.bin"), bincode::serialize(&old).unwrap()).unwrap();
+        fs::write(
+            state_dir.join("entries.bin"),
+            bincode::serialize(&old).unwrap(),
+        )
+        .unwrap();
         let loaded = load_saved_entries(&state_dir).unwrap();
         assert_eq!(loaded["a.txt"].version.lamport, 7);
         assert_eq!(loaded["a.txt"].meta, crate::entries::FileMeta::default());
@@ -1762,19 +1769,35 @@ mod tests {
         let mut current = BTreeMap::new();
         current.insert("a.txt".to_string(), loaded["a.txt"].clone());
         let body = bincode::serialize(&current).unwrap();
-        fs::write(state_dir.join("entries.bin"), [INDEX_MAGIC, &body[..]].concat()).unwrap();
+        fs::write(
+            state_dir.join("entries.bin"),
+            [INDEX_MAGIC, &body[..]].concat(),
+        )
+        .unwrap();
         assert_eq!(load_saved_entries(&state_dir).unwrap(), current);
     }
 
     #[test]
     fn owners_only_differ_when_both_are_known() {
         use crate::entries::FileMeta;
-        let a = FileMeta { owner: Some((999, 999)), mtime_ms: Some(1) };
-        let b = FileMeta { owner: Some((0, 0)), mtime_ms: Some(2) };
-        let unknown = FileMeta { owner: None, mtime_ms: None };
+        let a = FileMeta {
+            owner: Some((999, 999)),
+            mtime_ms: Some(1),
+        };
+        let b = FileMeta {
+            owner: Some((0, 0)),
+            mtime_ms: Some(2),
+        };
+        let unknown = FileMeta {
+            owner: None,
+            mtime_ms: None,
+        };
         assert!(!a.same_owner(&b));
         assert!(a.same_owner(&unknown) && unknown.same_owner(&b));
-        assert!(a.same_owner(&FileMeta { owner: Some((999, 999)), mtime_ms: None }));
+        assert!(a.same_owner(&FileMeta {
+            owner: Some((999, 999)),
+            mtime_ms: None
+        }));
     }
 
     #[test]

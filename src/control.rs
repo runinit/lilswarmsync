@@ -272,7 +272,10 @@ pub async fn request(folder: &Path, request: &ControlRequest) -> io::Result<Valu
     let mut stream = UnixStream::connect(&path).await.map_err(|err| {
         io::Error::new(
             err.kind(),
-            format!("no daemon control socket at {} ({err}); is lilsync running?", path.display()),
+            format!(
+                "no daemon control socket at {} ({err}); is lilsync running?",
+                path.display()
+            ),
         )
     })?;
     let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;

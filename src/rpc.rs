@@ -344,7 +344,9 @@ impl RpcClient {
             )));
         }
         if count > params.max_chunks(size) || count > delta::MAX_CHUNKS {
-            return Err(io::Error::other(format!("implausible chunk count {count} from {peer}")));
+            return Err(io::Error::other(format!(
+                "implausible chunk count {count} from {peer}"
+            )));
         }
         let mut records = vec![0_u8; count as usize * delta::CHUNK_RECORD_BYTES];
         rpc_timeout(
@@ -365,7 +367,9 @@ impl RpcClient {
         let plan = delta::plan(&target, &basis_list);
         if plan.remote_ranges.len() > MAX_DELTA_RANGES {
             self.pool.checkin(peer, conn);
-            return Err(io::Error::other("delta too fragmented; using full transfer"));
+            return Err(io::Error::other(
+                "delta too fragmented; using full transfer",
+            ));
         }
 
         if !plan.remote_ranges.is_empty() {
@@ -417,9 +421,12 @@ impl RpcClient {
     ) -> io::Result<Option<(NodeId, Vec<MemberEntry>)>> {
         let local = self.identity.node_id();
         let endpoint = addr.to_string();
-        let mut conn = timeout(CONNECT_TIMEOUT, NoiseConnection::connect(&endpoint, &self.identity))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {endpoint}")))??;
+        let mut conn = timeout(
+            CONNECT_TIMEOUT,
+            NoiseConnection::connect(&endpoint, &self.identity),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {endpoint}")))??;
         let peer = conn.peer();
         if peer == local {
             return Ok(None);
@@ -622,10 +629,8 @@ async fn rebuild(
     dest: &Path,
     content_hash: [u8; 32],
 ) -> io::Result<()> {
-    let mut out = tokio::io::BufWriter::with_capacity(
-        1024 * 1024,
-        tokio::fs::File::create(dest).await?,
-    );
+    let mut out =
+        tokio::io::BufWriter::with_capacity(1024 * 1024, tokio::fs::File::create(dest).await?);
     let mut basis = tokio::fs::File::open(basis).await?;
     let mut whole = blake3::Hasher::new();
     let mut buf = Vec::new();
@@ -749,6 +754,7 @@ pub async fn spawn_server(
     Ok((port, handle))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: TcpStream,
     addr: SocketAddr,
@@ -801,8 +807,16 @@ async fn handle_connection(
             ranges,
         } = request
         {
-            handle_get_chunks(&mut conn, request_id, content_hash, ranges, peer, &state, &group)
-                .await?;
+            handle_get_chunks(
+                &mut conn,
+                request_id,
+                content_hash,
+                ranges,
+                peer,
+                &state,
+                &group,
+            )
+            .await?;
         } else {
             let response = handle_request(
                 request,
@@ -988,7 +1002,9 @@ fn validate_ranges(ranges: &[(u64, u64)], size: u64) -> Result<u64, String> {
     for &(offset, len) in ranges {
         let end = offset.checked_add(len).ok_or("range overflows")?;
         if len == 0 || offset < next_free || end > size {
-            return Err(format!("invalid range {offset}+{len} for {size}-byte object"));
+            return Err(format!(
+                "invalid range {offset}+{len} for {size}-byte object"
+            ));
         }
         next_free = end;
         total += len;
@@ -1087,6 +1103,7 @@ async fn check_known_member(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     request: RequestMessage,
     peer: NodeId,
@@ -1321,8 +1338,14 @@ mod tests {
         assert_eq!(validate_ranges(&[(0, 10), (20, 5)], 100), Ok(15));
         assert!(validate_ranges(&[(0, 0)], 100).is_err(), "empty range");
         assert!(validate_ranges(&[(90, 20)], 100).is_err(), "past end");
-        assert!(validate_ranges(&[(20, 5), (0, 10)], 100).is_err(), "unordered");
-        assert!(validate_ranges(&[(0, 10), (5, 10)], 100).is_err(), "overlapping");
+        assert!(
+            validate_ranges(&[(20, 5), (0, 10)], 100).is_err(),
+            "unordered"
+        );
+        assert!(
+            validate_ranges(&[(0, 10), (5, 10)], 100).is_err(),
+            "overlapping"
+        );
         assert!(validate_ranges(&[(u64::MAX, 2)], 100).is_err(), "overflow");
     }
 

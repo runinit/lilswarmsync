@@ -65,7 +65,12 @@ pub struct SyncOptions {
     /// (repeatable or comma-separated). DNS names are re-resolved every
     /// round and every address is tried, so `tasks.<service>:<port>` finds
     /// all tasks of a Swarm service.
-    #[arg(long, value_name = "HOST:PORT", env = "LILSYNC_SEEDS", value_delimiter = ',')]
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        env = "LILSYNC_SEEDS",
+        value_delimiter = ','
+    )]
     pub seed: Vec<String>,
 }
 
@@ -223,10 +228,10 @@ pub struct JoinTicket {
 }
 
 /// Ticket wire format, base62-encoded as one big-endian integer:
-/// `[version=2][issuer 32 bytes][secret 32 bytes][endpoints utf8]` where
+/// `[version=3][issuer 32 bytes][secret 32 bytes][endpoints utf8]` where
 /// endpoints are comma-joined `host:port` strings. The leading version byte
 /// is non-zero, so the exact byte length survives the base62 round trip.
-const TICKET_VERSION: u8 = 2;
+const TICKET_VERSION: u8 = 3;
 const TICKET_MIN_BYTES: usize = 1 + 32 + 32;
 const TICKET_MAX_BYTES: usize = TICKET_MIN_BYTES + MAX_TICKET_ENDPOINT_BYTES;
 pub const MAX_TICKET_ENDPOINT_BYTES: usize = 384;

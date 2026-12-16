@@ -89,7 +89,10 @@ pub fn create_invite(
     let secret_hex = hex(secret_bytes);
     let expires_at = now_ms()? + expire_secs.saturating_mul(1000);
     add_invite(&state_dir.join(INVITES_FILE), &secret_hex, expires_at)?;
-    println!("{}", encode_ticket(node_id, &secret_bytes, &ticket_endpoints)?);
+    println!(
+        "{}",
+        encode_ticket(node_id, &secret_bytes, &ticket_endpoints)?
+    );
     tracing::info!(
         "invite expires in {}s, endpoints {}",
         expire_secs,

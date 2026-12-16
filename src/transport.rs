@@ -239,7 +239,7 @@ impl NoiseConnection {
 
 fn auth_message(node_id: NodeId, handshake_hash: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(32 + handshake_hash.len() + 24);
-    message.extend_from_slice(b"lilsync-noise-auth-v1");
+    message.extend_from_slice(b"lilsync-swarm-noise-auth-v2");
     message.extend_from_slice(node_id.as_bytes());
     message.extend_from_slice(handshake_hash);
     message

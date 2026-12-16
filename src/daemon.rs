@@ -199,6 +199,7 @@ pub enum RunMode {
     Foreground { status: bool },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_sync(
     folder: PathBuf,
     name: Option<String>,
@@ -271,7 +272,9 @@ pub async fn run_sync(
     }
     // Reuse the last listen port so gossiped endpoints stay valid across
     // restarts; --port overrides and becomes the new persisted port.
-    let requested_port = port.or_else(|| endpoints::load_port(&state_dir)).unwrap_or(0);
+    let requested_port = port
+        .or_else(|| endpoints::load_port(&state_dir))
+        .unwrap_or(0);
     let (rpc_port, _rpc_server) = rpc::spawn_server(
         Arc::clone(&identity),
         Arc::clone(&state),
@@ -502,27 +505,38 @@ async fn key_join_loop(
     let mut own_addrs = std::collections::HashSet::new();
     loop {
         for seed in &seeds {
-            let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host(seed.as_str()).await {
-                Ok(addrs) => addrs.collect(),
-                Err(err) => {
-                    tracing::debug!("seed {seed} did not resolve: {err}");
-                    continue;
-                }
-            };
+            let addrs: Vec<std::net::SocketAddr> =
+                match tokio::net::lookup_host(seed.as_str()).await {
+                    Ok(addrs) => addrs.collect(),
+                    Err(err) => {
+                        tracing::debug!("seed {seed} did not resolve: {err}");
+                        continue;
+                    }
+                };
             for addr in addrs {
-                if own_addrs.contains(&addr) || known_member_addr(&group, &address_book, addr).await {
+                if own_addrs.contains(&addr) || known_member_addr(&group, &address_book, addr).await
+                {
                     continue;
                 }
-                match tokio::time::timeout(KEY_JOIN_ATTEMPT_TIMEOUT, rpc.key_join_endpoint(addr, &key))
-                    .await
+                match tokio::time::timeout(
+                    KEY_JOIN_ATTEMPT_TIMEOUT,
+                    rpc.key_join_endpoint(addr, &key),
+                )
+                .await
                 {
                     Ok(Ok(None)) => {
                         own_addrs.insert(addr);
                     }
                     Ok(Ok(Some((peer, members)))) => {
                         let endpoint = endpoints::format_endpoint(addr.ip(), addr.port());
-                        endpoints::merge_peer_endpoints(&address_book, peer, Some(endpoint), &[], None)
-                            .await;
+                        endpoints::merge_peer_endpoints(
+                            &address_book,
+                            peer,
+                            Some(endpoint),
+                            &[],
+                            None,
+                        )
+                        .await;
                         let book = address_book.read().await.clone();
                         if let Err(err) = endpoints::save_address_book(&state_dir, &book) {
                             tracing::warn!("could not save endpoints: {err}");
@@ -542,7 +556,9 @@ async fn key_join_loop(
                                 let _ = events.send(rpc::RpcEvent::PeerJoined { peer });
                             }
                             Ok(false) => {}
-                            Err(err) => tracing::warn!("could not record members from {peer}: {err}"),
+                            Err(err) => {
+                                tracing::warn!("could not record members from {peer}: {err}")
+                            }
                         }
                     }
                     Ok(Err(err)) => tracing::debug!("key join via {seed} ({addr}) failed: {err}"),
@@ -562,9 +578,10 @@ async fn known_member_addr(
     let endpoint = endpoints::format_endpoint(addr.ip(), addr.port());
     let active = group.read().await.active_peers();
     let book = address_book.read().await;
-    active
-        .iter()
-        .any(|peer| book.get(peer).is_some_and(|info| info.endpoints.contains(&endpoint)))
+    active.iter().any(|peer| {
+        book.get(peer)
+            .is_some_and(|info| info.endpoints.contains(&endpoint))
+    })
 }
 
 async fn shutdown_signal() {

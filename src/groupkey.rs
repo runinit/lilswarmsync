@@ -35,7 +35,10 @@ impl GroupKey {
     /// whitespace is ignored); `lilsync keygen` prints a suitable one.
     pub fn load(path: &Path) -> io::Result<Self> {
         let raw = std::fs::read(path).map_err(|err| {
-            io::Error::new(err.kind(), format!("read group key {}: {err}", path.display()))
+            io::Error::new(
+                err.kind(),
+                format!("read group key {}: {err}", path.display()),
+            )
         })?;
         Self::from_secret(raw.trim_ascii()).map_err(|err| {
             io::Error::new(err.kind(), format!("group key {}: {err}", path.display()))
@@ -63,11 +66,15 @@ impl GroupKey {
     }
 
     pub fn join_proof(&self, joiner: &NodeId, responder: &NodeId) -> String {
-        self.mac(b"lilsync-key-join", joiner, responder).to_hex().to_string()
+        self.mac(b"lilsync-key-join", joiner, responder)
+            .to_hex()
+            .to_string()
     }
 
     pub fn accept_proof(&self, joiner: &NodeId, responder: &NodeId) -> String {
-        self.mac(b"lilsync-key-accept", joiner, responder).to_hex().to_string()
+        self.mac(b"lilsync-key-accept", joiner, responder)
+            .to_hex()
+            .to_string()
     }
 
     pub fn verify_join(&self, proof: &str, joiner: &NodeId, responder: &NodeId) -> bool {
@@ -108,7 +115,10 @@ mod tests {
         assert!(!other.verify_join(&proof, &a, &b), "wrong key");
         assert!(!key.verify_join(&proof, &c, &b), "other joiner");
         assert!(!key.verify_join(&proof, &a, &c), "other responder");
-        assert!(!key.verify_accept(&proof, &a, &b), "join proof is not an accept proof");
+        assert!(
+            !key.verify_accept(&proof, &a, &b),
+            "join proof is not an accept proof"
+        );
         assert!(!key.verify_join("not hex", &a, &b));
     }
 

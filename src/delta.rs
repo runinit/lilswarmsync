@@ -135,7 +135,7 @@ pub fn encode_records(chunks: &[ChunkRef]) -> Vec<u8> {
 }
 
 pub fn decode_records(bytes: &[u8]) -> io::Result<Vec<ChunkRef>> {
-    if bytes.len() % CHUNK_RECORD_BYTES != 0 {
+    if !bytes.len().is_multiple_of(CHUNK_RECORD_BYTES) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "chunk list length is not a whole number of records",
@@ -153,7 +153,9 @@ pub fn decode_records(bytes: &[u8]) -> io::Result<Vec<ChunkRef>> {
 /// Check a received chunk list against the object it claims to describe.
 pub fn validate_list(chunks: &[ChunkRef], params: ChunkParams, size: u64) -> io::Result<()> {
     let total: u64 = chunks.iter().map(|c| c.len as u64).sum();
-    let bad_len = chunks.iter().any(|c| c.len == 0 || c.len as usize > params.max());
+    let bad_len = chunks
+        .iter()
+        .any(|c| c.len == 0 || c.len as usize > params.max());
     if total != size || bad_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -203,7 +205,9 @@ pub fn plan(target: &[ChunkRef], basis: &ChunkList) -> Plan {
                 steps.push((*chunk, Source::Remote));
                 fetch_bytes += chunk.len as u64;
                 match remote_ranges.last_mut() {
-                    Some((start, len)) if *start + *len == target_offset => *len += chunk.len as u64,
+                    Some((start, len)) if *start + *len == target_offset => {
+                        *len += chunk.len as u64
+                    }
                     _ => remote_ranges.push((target_offset, chunk.len as u64)),
                 }
             }
@@ -220,8 +224,10 @@ pub fn plan(target: &[ChunkRef], basis: &ChunkList) -> Plan {
 
 /// Small FIFO cache of chunk lists keyed by content hash, so serving the
 /// same object to several peers chunks it once.
+type CacheKey = ([u8; 32], ChunkParams);
+
 pub struct ChunkCache {
-    inner: Mutex<(HashMap<([u8; 32], ChunkParams), Arc<ChunkList>>, VecDeque<([u8; 32], ChunkParams)>)>,
+    inner: Mutex<(HashMap<CacheKey, Arc<ChunkList>>, VecDeque<CacheKey>)>,
     capacity: usize,
 }
 
@@ -234,7 +240,12 @@ impl ChunkCache {
     }
 
     pub fn get(&self, hash: [u8; 32], params: ChunkParams) -> Option<Arc<ChunkList>> {
-        self.inner.lock().expect("chunk cache poisoned").0.get(&(hash, params)).cloned()
+        self.inner
+            .lock()
+            .expect("chunk cache poisoned")
+            .0
+            .get(&(hash, params))
+            .cloned()
     }
 
     pub fn insert(&self, hash: [u8; 32], list: Arc<ChunkList>) {
@@ -302,7 +313,11 @@ mod tests {
         let plan = plan(&target.chunks, &basis);
 
         assert_eq!(plan.reused_bytes + plan.fetch_bytes, new.len() as u64);
-        assert!(plan.fetch_bytes < new.len() as u64 / 10, "fetched {}", plan.fetch_bytes);
+        assert!(
+            plan.fetch_bytes < new.len() as u64 / 10,
+            "fetched {}",
+            plan.fetch_bytes
+        );
         assert!(plan.remote_ranges.len() <= 4);
 
         // Rebuild from the plan and check it is byte-identical.
@@ -315,7 +330,9 @@ mod tests {
                     let start = *basis_offset as usize;
                     rebuilt.extend_from_slice(&old[start..start + len]);
                 }
-                Source::Remote => rebuilt.extend_from_slice(&new[target_offset..target_offset + len]),
+                Source::Remote => {
+                    rebuilt.extend_from_slice(&new[target_offset..target_offset + len])
+                }
             }
             target_offset += len;
         }
@@ -325,7 +342,12 @@ mod tests {
     #[test]
     fn remote_ranges_are_merged_and_ordered() {
         let target = chunk_reader(&data(1_000_000, 3)[..], ChunkParams { avg: MIN_AVG }).unwrap();
-        let empty = ChunkList { params: target.params, size: 0, file_hash: [0; 32], chunks: vec![] };
+        let empty = ChunkList {
+            params: target.params,
+            size: 0,
+            file_hash: [0; 32],
+            chunks: vec![],
+        };
         let plan = plan(&target.chunks, &empty);
         assert_eq!(plan.remote_ranges, vec![(0, 1_000_000)]);
         assert_eq!(plan.reused_bytes, 0);
@@ -335,7 +357,14 @@ mod tests {
     fn cache_evicts_oldest() {
         let cache = ChunkCache::new(2);
         let p = ChunkParams { avg: MIN_AVG };
-        let list = |n: u8| Arc::new(ChunkList { params: p, size: n as u64, file_hash: [n; 32], chunks: vec![] });
+        let list = |n: u8| {
+            Arc::new(ChunkList {
+                params: p,
+                size: n as u64,
+                file_hash: [n; 32],
+                chunks: vec![],
+            })
+        };
         cache.insert([1; 32], list(1));
         cache.insert([2; 32], list(2));
         cache.insert([3; 32], list(3));

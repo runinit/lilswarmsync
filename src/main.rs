@@ -227,7 +227,10 @@ async fn run(cli: Cli) -> io::Result<()> {
 
 /// Send one control request to the running daemon, print the JSON answer,
 /// and exit non-zero when it reports failure (so scripts can gate on it).
-async fn control_cmd(folder: &std::path::Path, request: &control::ControlRequest) -> io::Result<()> {
+async fn control_cmd(
+    folder: &std::path::Path,
+    request: &control::ControlRequest,
+) -> io::Result<()> {
     let response = control::request(folder, request).await?;
     println!(
         "{}",
