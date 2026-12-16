@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **This is the `swarm` fork of lilsync (0.6.0-swarm.1).** It adds delta
+> transfers, ownership and mtime sync, a local control socket with flush/wait
+> barriers, and group-key joining for Docker Swarm. Its wire protocol is
+> **not compatible** with upstream lilsync: the two refuse each other at the
+> handshake. See [What the Swarm fork adds](#what-the-swarm-fork-adds).
+
 > [!WARNING]
 > `lilsync` is **experimental**! There may be bugs that could DELETE or EXPOSE
 > your files. I use it, but **use it at your own risk.**
@@ -23,6 +30,91 @@
 
 > [!NOTE]
 > See [SECURITY.md](SECURITY.md) for the full threat model and known limitations.
+
+## What the Swarm fork adds
+
+### Delta transfers
+
+Changed files are rebuilt from the copy already on disk. The sender splits
+the new version into content-defined chunks (FastCDC, 16 KiB to 1 MiB
+average depending on file size) and sends the list of chunk hashes. The
+receiver chunks its local copy the same way, reuses every matching chunk and
+fetches only the missing byte ranges. Each chunk and the whole file are
+checked against BLAKE3 hashes before install; any failure falls back to a
+full transfer. Files under 256 KiB are always sent whole. Logged as
+`delta path=... reused=... fetched=...`.
+
+In testing, a 4 KiB insert, a 1 KiB overwrite and a 100 KiB append to a
+64 MiB file fetched 178 KB.
+
+### Ownership and modification times
+
+Entries carry the file's uid/gid and mtime. When the daemon runs as root,
+ownership is applied to received files and directories, and a `chown` alone
+syncs as a change. That is what containers running as non-root users need.
+Non-root daemons (or `--no-preserve-owner`) neither apply nor report
+ownership, so they never fight a root node over it. If a `chown` is refused
+(rootless containers, root-squashed mounts), ownership tracking switches off
+for that process with a warning. mtimes are applied to files, not
+directories.
+
+### Control socket, flush and wait
+
+The daemon serves `<folder>/.lil/control.sock` (mode 0600), one JSON
+request per connection:
+
+```bash
+lilsync flush <folder> [--peers N] [--timeout-secs 30]   # rescan now, wait for N peers to hold it
+lilsync wait  <folder> [--peers N] [--timeout-secs 30]   # wait until N peers match this node
+lilsync rescan <folder>
+```
+
+Both exit 1 on timeout, so they can gate scripts:
+- **Before a container stops or a Swarm task moves**, run `flush`, so data written
+  just before the stop is not lost.
+- **Before a container starts**, run `wait`, so it doesn't start on a stale copy.
+
+Peers are checked directly with `GetRoot` every 250 ms rather than at the
+next announcement. A peer counts once it reports the same state roots as
+this node. Under continuous writes on several nodes that may never happen,
+so use barriers at quiet moments.
+
+Raw protocol: `{"cmd":"status"}`, `{"cmd":"rescan"}`,
+`{"cmd":"flush","min_peers":1,"timeout_ms":30000}`,
+`{"cmd":"wait","min_peers":1,"timeout_ms":30000}`. Each answer is one JSON line with `"ok"`.
+
+### Group-key joining (no invite tickets)
+
+```bash
+lilsync keygen > group.key
+lilsync watch /data --group-key-file group.key --seed host1:7420 --seed host2:7420
+# or: LILSYNC_GROUP_KEY_FILE=... LILSYNC_SEEDS=tasks.lilsync_lilsync:7420
+```
+
+Every node with the same key admits every other key holder. Seeds are
+re-resolved every 30 s and every address is tried, so a Swarm DNS name such
+as `tasks.<service>` finds all tasks. Joining is a mutual proof: each side
+MACs the key over both node IDs, and the joiner checks the responder's proof
+before trusting its member list. Nodes that start together converge, because
+member lists merge by Lamport clock. **Holding the key is membership**: a
+node removed with `lilsync remove` rejoins if it still has the key, so rotate
+the key to evict one. Invite tickets still work alongside.
+
+### Docker Swarm
+
+[`deploy/swarm/`](deploy/swarm/) has a Dockerfile and a stack file. They run
+one lilsync task per node (`mode: global`) over a bind-mounted
+`/var/lib/lilvol`, with the group key as a Docker secret and seeds from
+Swarm DNS. These two files have not been tested on a real Swarm yet.
+
+### Compatibility
+
+- **Wire protocol:** new RPCs (`GetChunkList`, `GetChunks`, `KeyJoin`), a new
+  entry hash (`lil-entry-v2`) and a new handshake label. Upstream nodes are
+  refused, and so are tickets from them (ticket version 3).
+- **Upgrading in place:** an existing `.lil/entries.bin` from 0.5 is migrated
+  on first start, and new indexes are written with a `LILIDX2` header. Every
+  member of a group must be upgraded together.
 
 ## Installation
 
@@ -101,6 +193,7 @@ State is stored inside the synced folder under `.lil/`:
 | `entries.bin` | Persisted entry index (survives restarts) |
 | `lamport` | Persisted Lamport clock |
 | `gc-watermark.bin` | Persisted tombstone garbage-collection watermark |
+| `control.sock` | Local control socket (flush, wait, rescan, status) |
 
 ## Adding a Second Node
 
@@ -137,7 +230,15 @@ lilsync invite <folder> [--expire-secs <secs>] [--endpoint <host:port>]...
 lilsync join   <folder> <ticket> [--name <name>] [--exit] [--port <port>]
 lilsync peers  <folder>
 lilsync remove <folder> <id>
+lilsync flush  <folder> [--peers N] [--timeout-secs S]
+lilsync wait   <folder> [--peers N] [--timeout-secs S]
+lilsync rescan <folder>
+lilsync keygen
 ```
+
+`start`, `watch` and `join` also take `--group-key-file`, `--seed` and
+`--no-preserve-owner` (environment: `LILSYNC_GROUP_KEY_FILE`,
+`LILSYNC_SEEDS`, `LILSYNC_NO_PRESERVE_OWNER`).
 
 - `start` forks into the background; logs go to `<folder>/.lil/sync.log`.
 - `status` is read-only. With a running daemon it also shows uptime, port,

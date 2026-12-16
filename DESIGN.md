@@ -34,6 +34,9 @@ if it appears as active in the local membership ledger.
 Each node stores a 32-byte Ed25519 private key in `.lil/private.key`. The
 Ed25519 public key is the node ID.
 
+(The Swarm fork signs `lilsync-swarm-noise-auth-v2` instead of
+`lilsync-noise-auth-v1`, so it and upstream refuse each other.)
+
 Peers establish a Noise `NN` session over TCP and then exchange signed identity
 payloads inside the encrypted session. The Ed25519 signature binds each node ID
 to the Noise handshake transcript, so the encrypted connection is associated
@@ -106,6 +109,9 @@ All RPCs run over a fresh Noise-encrypted TCP connection.
 | `GetNode` | Read one Merkle tree node by path prefix |
 | `GetEntries` | Read the replicated entries listed in one tree node |
 | `GetObject` | Stream file content by content hash |
+| `GetChunkList` | Stream an object's FastCDC chunk list (36-byte records: `u32` length + BLAKE3) |
+| `GetChunks` | Stream ascending, non-overlapping byte ranges of an object |
+| `KeyJoin` | Join by group-key proof; answered with the ledger and the responder's proof |
 | `Announce` | Deliver a sync-state, filesystem-changed, peers, or endpoints announcement |
 
 File content is streamed in encrypted chunks. The sender transmits exactly
@@ -117,6 +123,55 @@ share a 10 s deadline, the identity payload is capped at 1 KiB, requests
 from peers not in the ledger are capped at 4 KiB, idle connections close
 after 120 s, and at most 256 inbound connections are served at once.
 Clients discard pooled connections idle for more than 60 s.
+
+## Delta Transfers
+
+For objects of at least 256 KiB, the receiver looks for a regular file at
+the same path to use as its starting copy (the basis). If there is one, it
+asks the sender for the object's chunk list. The sender chooses the FastCDC
+average from the size (about 8192 chunks, clamped to 16 KiB–1 MiB; min is
+avg/4, max is avg×4), chunks the file, and checks that the whole-file hash
+equals the requested content hash; if not, the file changed on disk and it
+answers with an error. Lists are cached per (content hash, average). The
+receiver chunks the basis with the same settings and plans each target
+chunk as local (copied from a basis offset) or remote. Consecutive remote
+chunks are merged into ranges and requested with one `GetChunks`. The
+receiver writes the target in order, checking every chunk's BLAKE3 and then
+the whole file before the usual temp-file install. Any error (no basis,
+mismatch, more than 100 000 ranges) falls back to `GetObject`.
+
+## File Metadata
+
+`Entry.meta` holds `owner: Option<(uid, gid)>` and `mtime_ms`. Both are
+included in the entry hash (`lil-entry-v2`). Ownership counts as part of
+the observed state, so a `chown` makes a new version, but owners are only
+compared when both sides recorded one. mtime travels with a version and
+never creates one. Ownership is observed and applied only by root daemons;
+a refused `lchown` disables ownership tracking for the process, so an owner
+that cannot be applied is never reported back as a local change. Times and
+owner are set on the temp file before the rename. Installing a file also
+drops its scan-cache entry, so a cached hash keyed by an older
+(size, mtime) can never stand in for the new content.
+
+## Control Socket
+
+`.lil/control.sock` (0600) accepts one JSON request line per connection.
+`flush` runs a full rescan under the reconcile gate, announces the new roots
+straight away, then polls every active peer with `GetRoot` (2 s timeout per
+probe, every 250 ms). It succeeds once `min_peers` peers (default: all)
+report either the roots it started with or this node's current roots. `wait`
+is the same without the rescan.
+
+## Group Keys
+
+`key = BLAKE3.derive_key("lilsync 2026 group key v1", secret)`. A joiner
+sends `MAC(key, "lilsync-key-join" ‖ joiner ‖ responder)`. The responder
+checks it against the authenticated Noise peer and its own ID, adds the
+joiner (reactivating it if it was removed), and returns the ledger together
+with `MAC(key, "lilsync-key-accept" ‖ joiner ‖ responder)`. The joiner
+checks that before merging the ledger. A background loop re-resolves the
+seeds every 30 s and key-joins any address that isn't this node or a known
+active member's endpoint.
 
 ## Applying Remote Changes
 

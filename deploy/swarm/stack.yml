@@ -1,0 +1,45 @@
+# One lilsync task per Swarm node, all syncing the host folder
+# /var/lib/lilvol. Nodes admit each other with a shared group key.
+#
+#   lilsync keygen | docker secret create lilsync_group_key -
+#   mkdir -p /var/lib/lilvol            # on every node
+#   docker stack deploy -c deploy/swarm/stack.yml lilsync
+#
+# Deploying the stack as "lilsync" names the service lilsync_lilsync,
+# so tasks.lilsync_lilsync resolves to every task's overlay address.
+# Check from inside a task with: getent hosts tasks.lilsync_lilsync
+
+services:
+  lilsync:
+    image: lilsync-swarm:0.6.0-swarm.1
+    command: ["watch", "/data", "--port", "7420"]
+    environment:
+      LILSYNC_GROUP_KEY_FILE: /run/secrets/lilsync_group_key
+      LILSYNC_SEEDS: tasks.lilsync_lilsync:7420
+      RUST_LOG: info
+    secrets:
+      - lilsync_group_key
+    volumes:
+      # The node identity lives in /data/.lil, so a restarted task keeps
+      # its node ID and peers recognise it.
+      - type: bind
+        source: /var/lib/lilvol
+        target: /data
+    networks:
+      - lilsync
+    stop_grace_period: 30s
+    deploy:
+      mode: global
+      restart_policy:
+        condition: any
+
+networks:
+  lilsync:
+    driver: overlay
+    # Traffic is already Noise-encrypted; this only hides metadata.
+    driver_opts:
+      encrypted: "true"
+
+secrets:
+  lilsync_group_key:
+    external: true
