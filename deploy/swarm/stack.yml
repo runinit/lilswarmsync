@@ -1,24 +1,24 @@
-# One lilsync task per Swarm node, all syncing the host folder
+# One lilswarmsync task per Swarm node, all syncing the host folder
 # /var/lib/lilvol. Nodes admit each other with a shared group key.
 #
-#   lilsync keygen | docker secret create lilsync_group_key -
+#   lilswarmsync keygen | docker secret create lilswarmsync_group_key -
 #   mkdir -p /var/lib/lilvol            # on every node
-#   docker stack deploy -c deploy/swarm/stack.yml lilsync
+#   docker stack deploy -c deploy/swarm/stack.yml lilswarmsync
 #
-# Deploying the stack as "lilsync" names the service lilsync_lilsync,
-# so tasks.lilsync_lilsync resolves to every task's overlay address.
-# Check from inside a task with: getent hosts tasks.lilsync_lilsync
+# Deploying the stack as "lilswarmsync" names the service lilswarmsync_lilswarmsync,
+# so tasks.lilswarmsync_lilswarmsync resolves to every task's overlay address.
+# Check from inside a task with: getent hosts tasks.lilswarmsync_lilswarmsync
 
 services:
-  lilsync:
-    image: lilsync-swarm:0.6.0-swarm.1
+  lilswarmsync:
+    image: lilswarmsync:0.6.0
     command: ["watch", "/data", "--port", "7420"]
     environment:
-      LILSYNC_GROUP_KEY_FILE: /run/secrets/lilsync_group_key
-      LILSYNC_SEEDS: tasks.lilsync_lilsync:7420
+      LILSWARMSYNC_GROUP_KEY_FILE: /run/secrets/lilswarmsync_group_key
+      LILSWARMSYNC_SEEDS: tasks.lilswarmsync_lilswarmsync:7420
       RUST_LOG: info
     secrets:
-      - lilsync_group_key
+      - lilswarmsync_group_key
     volumes:
       # The node identity lives in /data/.lil, so a restarted task keeps
       # its node ID and peers recognise it.
@@ -26,7 +26,7 @@ services:
         source: /var/lib/lilvol
         target: /data
     networks:
-      - lilsync
+      - lilswarmsync
     stop_grace_period: 30s
     deploy:
       mode: global
@@ -34,12 +34,12 @@ services:
         condition: any
 
 networks:
-  lilsync:
+  lilswarmsync:
     driver: overlay
     # Traffic is already Noise-encrypted; this only hides metadata.
     driver_opts:
       encrypted: "true"
 
 secrets:
-  lilsync_group_key:
+  lilswarmsync_group_key:
     external: true

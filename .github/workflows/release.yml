@@ -22,9 +22,9 @@ jobs:
 
       - name: Package
         run: |
-          ARCHIVE="lilsync-${{ inputs.version }}-aarch64-apple-darwin"
+          ARCHIVE="lilswarmsync-${{ inputs.version }}-aarch64-apple-darwin"
           mkdir -p "dist/$ARCHIVE"
-          cp target/aarch64-apple-darwin/dist/lilsync README.md LICENSE "dist/$ARCHIVE/"
+          cp target/aarch64-apple-darwin/dist/lilswarmsync README.md LICENSE "dist/$ARCHIVE/"
           tar -czf "$ARCHIVE.tar.gz" -C dist "$ARCHIVE"
 
       - uses: actions/upload-artifact@v7
@@ -57,9 +57,9 @@ jobs:
       - name: Package
         run: |
           for TARGET in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            ARCHIVE="lilsync-${{ inputs.version }}-$TARGET"
+            ARCHIVE="lilswarmsync-${{ inputs.version }}-$TARGET"
             mkdir -p "dist/$ARCHIVE"
-            cp "target/$TARGET/dist/lilsync" README.md LICENSE "dist/$ARCHIVE/"
+            cp "target/$TARGET/dist/lilswarmsync" README.md LICENSE "dist/$ARCHIVE/"
             tar -czf "$ARCHIVE.tar.gz" -C dist "$ARCHIVE"
           done
 
@@ -84,11 +84,3 @@ jobs:
           name: ${{ inputs.version }}
           files: "*.tar.gz"
           generate_release_notes: true
-
-  homebrew:
-    needs: release
-    uses: ./.github/workflows/update-homebrew-formula.yml
-    with:
-      tag: ${{ inputs.version }}
-    secrets: inherit
-

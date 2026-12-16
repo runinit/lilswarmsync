@@ -1,15 +1,15 @@
 [package]
-name = "lilsync"
-version = "0.6.0-swarm.1"
+name = "lilswarmsync"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.94.1"
-description = "a little tool to sync your files"
+description = "Peer-to-peer folder sync for replicated Docker Swarm volumes (hard fork of lilsync)"
 license = "MIT"
-repository = "https://github.com/vrypan/lilsync"
-homepage = "https://github.com/vrypan/lilsync"
+repository = "https://github.com/runinit/lilswarmsync"
+homepage = "https://github.com/runinit/lilswarmsync"
 
 [[bin]]
-name = "lilsync"
+name = "lilswarmsync"
 path = "src/main.rs"
 
 [dependencies]

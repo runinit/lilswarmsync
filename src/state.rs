@@ -26,7 +26,7 @@ static NEXT_RECV_ID: AtomicU64 = AtomicU64::new(1);
 /// and are migrated on load (bincode cannot detect added fields itself).
 const INDEX_MAGIC: &[u8] = b"LILIDX2\0";
 
-/// `Entry` as stored by lilsync 0.5 (before `meta`).
+/// `Entry` as stored by lilswarmsync 0.5 (before `meta`).
 #[derive(Debug, Clone, serde::Deserialize)]
 struct EntryV5 {
     path: String,

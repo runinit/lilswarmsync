@@ -1,4 +1,4 @@
-//! Live daemon status for `lilsync status`.
+//! Live daemon status for `lilswarmsync status`.
 //!
 //! The daemon's sync activity and peer reports live only in its memory, and
 //! `status` is a separate, read-only process. The daemon therefore writes a

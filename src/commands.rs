@@ -135,8 +135,8 @@ fn existing_state_dir(folder: &Path) -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "{} is not a lilsync folder (no .lil/{KEY_FILE}); \
-             run `lilsync start` or `lilsync join` first",
+            "{} is not a lilswarmsync folder (no .lil/{KEY_FILE}); \
+             run `lilswarmsync start` or `lilswarmsync join` first",
             folder.display()
         ),
     ))
@@ -529,7 +529,7 @@ pub fn stop_cmd(state_dir: &Path) -> io::Result<()> {
 pub fn stop_cmd(_state_dir: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "lilsync stop is not supported on this platform",
+        "lilswarmsync stop is not supported on this platform",
     ))
 }
 
@@ -548,7 +548,7 @@ pub fn acquire_daemon_lock(state_dir: &Path) -> io::Result<fs::File> {
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::WouldBlock {
             return Err(io::Error::other(
-                "another lilsync instance is already running on this folder",
+                "another lilswarmsync instance is already running on this folder",
             ));
         }
         return Err(err);
@@ -565,7 +565,7 @@ pub fn acquire_daemon_lock(state_dir: &Path) -> io::Result<fs::File> {
         .open(lock_path)
         .map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
-                io::Error::other("another lilsync instance is already running on this folder")
+                io::Error::other("another lilswarmsync instance is already running on this folder")
             } else {
                 err
             }
@@ -600,7 +600,10 @@ mod tests {
 
         let err = status_cmd(&folder).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert!(err.to_string().contains("not a lilsync folder"), "{err}");
+        assert!(
+            err.to_string().contains("not a lilswarmsync folder"),
+            "{err}"
+        );
         assert_eq!(
             peers_cmd(&folder).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -652,7 +655,7 @@ mod tests {
 
         assert_eq!(
             second.to_string(),
-            "another lilsync instance is already running on this folder"
+            "another lilswarmsync instance is already running on this folder"
         );
         drop(first);
         let _third = acquire_daemon_lock(tmp.path()).unwrap();

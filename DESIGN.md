@@ -1,8 +1,8 @@
-# lil Design
+# lilswarmsync Design
 
 ## Goal
 
-`lil` syncs a folder between a small, trusted group of nodes on a network
+`lilswarmsync` syncs a folder between a small, trusted group of nodes on a network
 where they can reach each other directly — a LAN, a Tailscale tailnet, or a
 VPN. Every node keeps a full copy of the folder and a full membership ledger.
 
@@ -34,8 +34,8 @@ if it appears as active in the local membership ledger.
 Each node stores a 32-byte Ed25519 private key in `.lil/private.key`. The
 Ed25519 public key is the node ID.
 
-(The Swarm fork signs `lilsync-swarm-noise-auth-v2` instead of
-`lilsync-noise-auth-v1`, so it and upstream refuse each other.)
+(lilswarmsync signs `lilswarmsync-noise-auth-v1` where lilsync signs
+`lilsync-noise-auth-v1`, so the two refuse each other.)
 
 Peers establish a Noise `NN` session over TCP and then exchange signed identity
 payloads inside the encrypted session. The Ed25519 signature binds each node ID
@@ -164,11 +164,11 @@ is the same without the rescan.
 
 ## Group Keys
 
-`key = BLAKE3.derive_key("lilsync 2026 group key v1", secret)`. A joiner
-sends `MAC(key, "lilsync-key-join" ‖ joiner ‖ responder)`. The responder
+`key = BLAKE3.derive_key("lilswarmsync group key v1", secret)`. A joiner
+sends `MAC(key, "lilswarmsync-key-join" ‖ joiner ‖ responder)`. The responder
 checks it against the authenticated Noise peer and its own ID, adds the
 joiner (reactivating it if it was removed), and returns the ledger together
-with `MAC(key, "lilsync-key-accept" ‖ joiner ‖ responder)`. The joiner
+with `MAC(key, "lilswarmsync-key-accept" ‖ joiner ‖ responder)`. The joiner
 checks that before merging the ledger. A background loop re-resolves the
 seeds every 30 s and key-joins any address that isn't this node or a known
 active member's endpoint.
@@ -279,7 +279,7 @@ All state lives in `<sync-folder>/.lil/`:
 | `entries.bin` | persisted replicated entry index |
 | `lamport` | persisted Lamport clock |
 | `gc-watermark.bin` | persisted tombstone GC watermark |
-| `status.json` | live daemon snapshot for `lilsync status`: current sync, each peer's last announced root and Lamport, last contact and last sync outcome; rewritten on change (checked every second), removed on shutdown, and ignored unless its writer pid is running |
+| `status.json` | live daemon snapshot for `lilswarmsync status`: current sync, each peer's last announced root and Lamport, last contact and last sync outcome; rewritten on change (checked every second), removed on shutdown, and ignored unless its writer pid is running |
 
 ### `peers.json` Schema
 

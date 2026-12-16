@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_lilsync");
+const BINARY: &str = env!("CARGO_BIN_EXE_lilswarmsync");
 
 fn wait_until(description: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -55,7 +55,7 @@ fn fresh_start_duplicate_start_and_stop_preserve_pid_ownership() {
     start(&folder);
     wait_until("duplicate start rejection", || {
         fs::read_to_string(state.join("sync.log"))
-            .is_ok_and(|log| log.contains("another lilsync instance is already running"))
+            .is_ok_and(|log| log.contains("another lilswarmsync instance is already running"))
     });
     assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid);
     let status = Command::new(BINARY)

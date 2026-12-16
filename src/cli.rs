@@ -8,7 +8,11 @@ use std::io;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "lilsync", about = "lilsync folder sync daemon", version)]
+#[command(
+    name = "lilswarmsync",
+    about = "lilswarmsync: peer-to-peer folder sync for Docker Swarm volumes",
+    version
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -49,17 +53,17 @@ impl Cli {
     }
 }
 
-/// Options added by the Swarm fork, shared by every command that runs the
+/// Options added by lilswarmsync, shared by every command that runs the
 /// sync daemon (`start`, `watch`, `join`).
 #[derive(Args, Debug, Clone, Default)]
 pub struct SyncOptions {
     /// Do not sync file ownership (uid/gid). Ownership is only synced when
     /// the daemon runs as root.
-    #[arg(long, env = "LILSYNC_NO_PRESERVE_OWNER")]
+    #[arg(long, env = "LILSWARMSYNC_NO_PRESERVE_OWNER")]
     pub no_preserve_owner: bool,
     /// Shared secret file (e.g. a Docker secret). Any node holding the same
-    /// key is admitted without an invite ticket; see `lilsync keygen`.
-    #[arg(long, value_name = "FILE", env = "LILSYNC_GROUP_KEY_FILE")]
+    /// key is admitted without an invite ticket; see `lilswarmsync keygen`.
+    #[arg(long, value_name = "FILE", env = "LILSWARMSYNC_GROUP_KEY_FILE")]
     pub group_key_file: Option<PathBuf>,
     /// host:port of other nodes to join through with the group key
     /// (repeatable or comma-separated). DNS names are re-resolved every
@@ -68,7 +72,7 @@ pub struct SyncOptions {
     #[arg(
         long,
         value_name = "HOST:PORT",
-        env = "LILSYNC_SEEDS",
+        env = "LILSWARMSYNC_SEEDS",
         value_delimiter = ','
     )]
     pub seed: Vec<String>,
@@ -139,7 +143,7 @@ pub enum Command {
     Join {
         /// Folder to sync
         folder: PathBuf,
-        /// 86-character base62 ticket from `lilsync invite`
+        /// 86-character base62 ticket from `lilswarmsync invite`
         ticket: String,
         /// Human-readable name for this node
         #[arg(long)]
@@ -244,7 +248,7 @@ pub fn parse_join_ticket(value: &str) -> io::Result<JoinTicket> {
     if bytes[0] != TICKET_VERSION {
         return Err(io::Error::other(format!(
             "unsupported ticket version {} (this build expects {TICKET_VERSION}; \
-             tickets from older lilsync versions are not compatible)",
+             tickets from lilsync are not compatible)",
             bytes[0]
         )));
     }

@@ -1,13 +1,13 @@
 [Unit]
-Description=lilsync folder sync daemon (%i)
+Description=lilswarmsync folder sync daemon (%i)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=youruser
-EnvironmentFile=/etc/lilsync/%i.conf
-ExecStart=/usr/local/bin/lilsync watch ${LILSYNC_FOLDER}
+EnvironmentFile=/etc/lilswarmsync/%i.conf
+ExecStart=/usr/local/bin/lilswarmsync watch ${LILSWARMSYNC_FOLDER}
 Restart=on-failure
 RestartSec=5
 

@@ -15,7 +15,7 @@
 //! checks the responder's proof before trusting its member list, so a rogue
 //! node answering at a seed address cannot feed it a fake group.
 //!
-//! Holding the key *is* membership: a node removed with `lilsync remove`
+//! Holding the key *is* membership: a node removed with `lilswarmsync remove`
 //! that still has the key will rejoin. To evict a node, rotate the key.
 
 use std::io;
@@ -23,7 +23,7 @@ use std::path::Path;
 
 use crate::identity::NodeId;
 
-const KEY_CONTEXT: &str = "lilsync 2026 group key v1";
+const KEY_CONTEXT: &str = "lilswarmsync group key v1";
 const MIN_SECRET_BYTES: usize = 16;
 
 pub struct GroupKey {
@@ -32,7 +32,7 @@ pub struct GroupKey {
 
 impl GroupKey {
     /// Load a key file. Any secret of at least 16 bytes works (surrounding
-    /// whitespace is ignored); `lilsync keygen` prints a suitable one.
+    /// whitespace is ignored); `lilswarmsync keygen` prints a suitable one.
     pub fn load(path: &Path) -> io::Result<Self> {
         let raw = std::fs::read(path).map_err(|err| {
             io::Error::new(
@@ -66,23 +66,26 @@ impl GroupKey {
     }
 
     pub fn join_proof(&self, joiner: &NodeId, responder: &NodeId) -> String {
-        self.mac(b"lilsync-key-join", joiner, responder)
+        self.mac(b"lilswarmsync-key-join", joiner, responder)
             .to_hex()
             .to_string()
     }
 
     pub fn accept_proof(&self, joiner: &NodeId, responder: &NodeId) -> String {
-        self.mac(b"lilsync-key-accept", joiner, responder)
+        self.mac(b"lilswarmsync-key-accept", joiner, responder)
             .to_hex()
             .to_string()
     }
 
     pub fn verify_join(&self, proof: &str, joiner: &NodeId, responder: &NodeId) -> bool {
-        verify(self.mac(b"lilsync-key-join", joiner, responder), proof)
+        verify(self.mac(b"lilswarmsync-key-join", joiner, responder), proof)
     }
 
     pub fn verify_accept(&self, proof: &str, joiner: &NodeId, responder: &NodeId) -> bool {
-        verify(self.mac(b"lilsync-key-accept", joiner, responder), proof)
+        verify(
+            self.mac(b"lilswarmsync-key-accept", joiner, responder),
+            proof,
+        )
     }
 }
 

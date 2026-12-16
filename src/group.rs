@@ -483,8 +483,8 @@ mod tests {
             children.push(
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "group::tests::consume_invite_process_worker"])
-                    .env("LILSYNC_INVITE_TEST_DIR", tmp.path())
-                    .env("LILSYNC_INVITE_TEST_WORKER", i.to_string())
+                    .env("LILSWARMSYNC_INVITE_TEST_DIR", tmp.path())
+                    .env("LILSWARMSYNC_INVITE_TEST_WORKER", i.to_string())
                     .stdout(std::process::Stdio::null())
                     .spawn()
                     .unwrap(),
@@ -514,11 +514,11 @@ mod tests {
     // Invoked by invite_is_single_use_across_processes in separate processes.
     #[test]
     fn consume_invite_process_worker() {
-        let Some(directory) = std::env::var_os("LILSYNC_INVITE_TEST_DIR") else {
+        let Some(directory) = std::env::var_os("LILSWARMSYNC_INVITE_TEST_DIR") else {
             return;
         };
         let directory = PathBuf::from(directory);
-        let worker = std::env::var("LILSYNC_INVITE_TEST_WORKER").unwrap();
+        let worker = std::env::var("LILSWARMSYNC_INVITE_TEST_WORKER").unwrap();
         fs::write(directory.join(format!("ready-{worker}")), []).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !directory.join("go").exists() {
@@ -594,7 +594,7 @@ mod tests {
         daemon.add_active_peer(node(2)).unwrap();
         daemon.add_active_peer(node(3)).unwrap();
 
-        // `lilsync remove` runs in another process while the daemon is up.
+        // `lilswarmsync remove` runs in another process while the daemon is up.
         let mut cli = GroupState::load_or_init(path.clone(), node(1)).unwrap();
         cli.remove_peer(&node(2).to_string()).unwrap();
 

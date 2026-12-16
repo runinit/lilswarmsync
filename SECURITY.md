@@ -52,7 +52,7 @@ for filesystem changes, and each node's addresses and listen port. They are
 encrypted in transit, but any current group member can see them.
 
 Removed members stop receiving new announcements once remaining peers have
-applied the removal. A node where `lilsync remove` is run applies it within
+applied the removal. A node where `lilswarmsync remove` is run applies it within
 a few seconds while its daemon runs (no restart needed) and broadcasts it. A removed member that still has a valid old key cannot
 download file content from peers that have the removal in their local member
 ledger.

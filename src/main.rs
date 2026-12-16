@@ -75,7 +75,7 @@ fn main() {
     }
 }
 
-/// Rust ignores SIGPIPE, so printing into a closed pipe (`lilsync status |
+/// Rust ignores SIGPIPE, so printing into a closed pipe (`lilswarmsync status |
 /// head -1`) makes `println!` panic. Commands that only print restore the
 /// default action and exit quietly instead. The daemon must keep ignoring
 /// SIGPIPE, or a peer closing a TCP connection would kill it.

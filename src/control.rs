@@ -273,7 +273,7 @@ pub async fn request(folder: &Path, request: &ControlRequest) -> io::Result<Valu
         io::Error::new(
             err.kind(),
             format!(
-                "no daemon control socket at {} ({err}); is lilsync running?",
+                "no daemon control socket at {} ({err}); is lilswarmsync running?",
                 path.display()
             ),
         )
