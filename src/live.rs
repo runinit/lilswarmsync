@@ -124,6 +124,7 @@ impl StatusState {
 }
 
 /// Fixed facts about the running daemon.
+#[derive(Clone)]
 pub struct DaemonInfo {
     pub started_at_ms: u64,
     pub port: u16,
@@ -149,7 +150,7 @@ pub async fn writer_loop(shared: crate::daemon::DaemonShared, info: DaemonInfo) 
     }
 }
 
-async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonInfo) -> LiveStatus {
+pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonInfo) -> LiveStatus {
     let (lamport, state_root, live_root) = {
         let state = shared.state.read().await;
         (state.lamport(), state.root_hash(), state.live_root_hash())

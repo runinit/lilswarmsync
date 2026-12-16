@@ -1,0 +1,311 @@
+//! Local control socket: `<folder>/.lil/control.sock`.
+//!
+//! Lets local tools (a Docker volume plugin, health checks, scripts) query
+//! and drive the running daemon without parsing files or racing timers.
+//! The protocol is one JSON request line per connection, answered by one
+//! JSON response line with an `ok` field. The socket is mode 0600 inside
+//! the 0700 `.lil` directory, so only the daemon's user can use it.
+//!
+//! Requests:
+//!
+//! * `{"cmd":"status"}`: the same live snapshot as `.lil/status.json`.
+//! * `{"cmd":"rescan"}`: scan the whole folder now and announce changes.
+//! * `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`: rescan, then wait
+//!   until at least `min_peers` active peers (default: all) hold this
+//!   node's state. Use before a task moves to another node.
+//! * `{"cmd":"wait","min_peers":1,"timeout_ms":30000}`: like `flush` without
+//!   the rescan. Use before starting a task, to know the local copy has
+//!   caught up.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
+
+use crate::daemon::{DaemonShared, apply_filesystem_paths, publish_sync_state};
+use crate::identity::NodeId;
+use crate::live::DaemonInfo;
+use crate::state::hex;
+use crate::ui::StateSnapshot;
+
+pub const CONTROL_SOCKET: &str = "control.sock";
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
+/// How often a barrier re-asks peers for their roots.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Per-peer limit for one `GetRoot` while polling; an unreachable peer
+/// must not stall the whole barrier.
+const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ControlRequest {
+    Status,
+    Rescan,
+    Flush {
+        #[serde(default)]
+        min_peers: Option<usize>,
+        #[serde(default = "default_timeout")]
+        timeout_ms: u64,
+    },
+    Wait {
+        #[serde(default)]
+        min_peers: Option<usize>,
+        #[serde(default = "default_timeout")]
+        timeout_ms: u64,
+    },
+}
+
+fn default_timeout() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+pub fn socket_path(folder: &Path) -> PathBuf {
+    folder.join(crate::ignore::STATE_DIR).join(CONTROL_SOCKET)
+}
+
+/// Bind the control socket and serve it until the daemon exits. A socket
+/// that cannot be bound (e.g. a path over the ~108-byte Unix limit) is
+/// logged and skipped; the daemon still syncs.
+pub fn spawn(shared: DaemonShared, info: Arc<DaemonInfo>) {
+    let path = shared.state_dir.join(CONTROL_SOCKET);
+    // The daemon lock is held, so any existing socket is stale.
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::warn!("control socket {} unavailable: {err}", path.display());
+            return;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    tracing::info!("control socket {}", path.display());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::debug!("control accept failed: {err}");
+                    continue;
+                }
+            };
+            let shared = shared.clone();
+            let info = Arc::clone(&info);
+            tokio::spawn(async move {
+                if let Err(err) = serve(stream, &shared, &info).await {
+                    tracing::debug!("control connection failed: {err}");
+                }
+            });
+        }
+    });
+}
+
+pub fn remove_socket(state_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir.join(CONTROL_SOCKET));
+}
+
+async fn serve(stream: UnixStream, shared: &DaemonShared, info: &DaemonInfo) -> io::Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    BufReader::new(read.take(MAX_REQUEST_BYTES))
+        .read_line(&mut line)
+        .await?;
+    let response = match serde_json::from_str::<ControlRequest>(line.trim()) {
+        Ok(request) => handle(request, shared, info).await,
+        Err(err) => json!({ "ok": false, "error": format!("bad request: {err}") }),
+    };
+    let mut bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    write.write_all(&bytes).await?;
+    write.shutdown().await
+}
+
+async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInfo) -> Value {
+    match request {
+        ControlRequest::Status => {
+            let status = crate::live::collect(shared, info).await;
+            json!({ "ok": true, "status": status })
+        }
+        ControlRequest::Rescan => {
+            let snapshot = rescan(shared).await;
+            json!({ "ok": true, "state_root": hex(snapshot.state_root) })
+        }
+        ControlRequest::Flush {
+            min_peers,
+            timeout_ms,
+        } => {
+            let started = Instant::now();
+            rescan(shared).await;
+            barrier(shared, min_peers, timeout_ms, started).await
+        }
+        ControlRequest::Wait {
+            min_peers,
+            timeout_ms,
+        } => barrier(shared, min_peers, timeout_ms, Instant::now()).await,
+    }
+}
+
+/// Full rescan under the reconcile gate, waiting for any running sync.
+async fn rescan(shared: &DaemonShared) -> StateSnapshot {
+    let _gate = shared.reconcile_gate.lock().await;
+    apply_filesystem_paths(
+        Arc::clone(&shared.state),
+        &shared.publisher,
+        Arc::clone(&shared.group),
+        &shared.local_origin,
+        Vec::new(),
+    )
+    .await;
+    StateSnapshot::from_state(&*shared.state.read().await)
+}
+
+fn roots(snapshot: &StateSnapshot) -> ([u8; 32], [u8; 32]) {
+    (snapshot.state_root, snapshot.live_root)
+}
+
+/// Wait until enough active peers report this node's roots.
+///
+/// A peer counts once its roots equal either the target (this node's state
+/// when the barrier started) or this node's current state (both moved on
+/// together). Under continuous concurrent writes neither may ever hold, so
+/// barriers are meant for quiescent moments such as container stop/start.
+async fn barrier(
+    shared: &DaemonShared,
+    min_peers: Option<usize>,
+    timeout_ms: u64,
+    started: Instant,
+) -> Value {
+    let deadline = started + Duration::from_millis(timeout_ms.min(MAX_TIMEOUT_MS));
+    let target_snapshot = StateSnapshot::from_state(&*shared.state.read().await);
+    let target = roots(&target_snapshot);
+    // Nudge peers now rather than at the next announce tick.
+    publish_sync_state(
+        &shared.publisher,
+        Arc::clone(&shared.group),
+        &target_snapshot,
+        &shared.local_origin,
+    )
+    .await;
+
+    loop {
+        let peers = shared.group.read().await.active_peers();
+        let needed = match min_peers {
+            None => peers.len(),
+            Some(n) if n > peers.len() => {
+                return json!({
+                    "ok": false,
+                    "error": format!("asked for {n} peers but the group has {} active", peers.len()),
+                });
+            }
+            Some(n) => n,
+        };
+        let current = roots(&StateSnapshot::from_state(&*shared.state.read().await));
+        let (matched, lagging) = probe(shared, &peers, target, current).await;
+        let waited_ms = started.elapsed().as_millis() as u64;
+        if matched.len() >= needed {
+            return json!({
+                "ok": true,
+                "state_root": hex(current.0),
+                "matched": matched,
+                "needed": needed,
+                "waited_ms": waited_ms,
+            });
+        }
+        if Instant::now() >= deadline {
+            return json!({
+                "ok": false,
+                "error": format!("timed out: {} of {needed} peers in sync", matched.len()),
+                "matched": matched,
+                "lagging": lagging,
+                "waited_ms": waited_ms,
+            });
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn probe(
+    shared: &DaemonShared,
+    peers: &[NodeId],
+    target: ([u8; 32], [u8; 32]),
+    current: ([u8; 32], [u8; 32]),
+) -> (Vec<String>, Vec<String>) {
+    let mut set = JoinSet::new();
+    for &peer in peers {
+        let rpc = shared.publisher.clone();
+        set.spawn(async move {
+            let roots = tokio::time::timeout(PEER_PROBE_TIMEOUT, rpc.get_root(peer)).await;
+            let in_sync = matches!(
+                roots,
+                Ok(Ok((state, live, _))) if (state, live) == target || (state, live) == current
+            );
+            (peer, in_sync)
+        });
+    }
+    let (mut matched, mut lagging) = (Vec::new(), Vec::new());
+    while let Some(Ok((peer, in_sync))) = set.join_next().await {
+        if in_sync {
+            matched.push(peer.to_string());
+        } else {
+            lagging.push(peer.to_string());
+        }
+    }
+    matched.sort();
+    lagging.sort();
+    (matched, lagging)
+}
+
+/// Client side, used by the `flush`, `wait` and `rescan` subcommands.
+pub async fn request(folder: &Path, request: &ControlRequest) -> io::Result<Value> {
+    let path = socket_path(folder);
+    let mut stream = UnixStream::connect(&path).await.map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("no daemon control socket at {} ({err}); is lilsync running?", path.display()),
+        )
+    })?;
+    let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line).await?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response).await?;
+    serde_json::from_str(response.trim()).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_parse_with_defaults() {
+        let r: ControlRequest = serde_json::from_str(r#"{"cmd":"flush"}"#).unwrap();
+        assert_eq!(
+            r,
+            ControlRequest::Flush {
+                min_peers: None,
+                timeout_ms: DEFAULT_TIMEOUT_MS
+            }
+        );
+        let r: ControlRequest =
+            serde_json::from_str(r#"{"cmd":"wait","min_peers":1,"timeout_ms":5}"#).unwrap();
+        assert_eq!(
+            r,
+            ControlRequest::Wait {
+                min_peers: Some(1),
+                timeout_ms: 5
+            }
+        );
+        assert!(serde_json::from_str::<ControlRequest>(r#"{"cmd":"rm -rf"}"#).is_err());
+    }
+}

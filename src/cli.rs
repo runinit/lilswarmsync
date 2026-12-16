@@ -26,7 +26,12 @@ impl Cli {
     pub fn output_only(&self) -> bool {
         matches!(
             self.command,
-            Command::Status { .. } | Command::Peers { .. } | Command::DumpState { .. }
+            Command::Status { .. }
+                | Command::Peers { .. }
+                | Command::DumpState { .. }
+                | Command::Flush { .. }
+                | Command::Wait { .. }
+                | Command::Rescan { .. }
         )
     }
 
@@ -155,6 +160,35 @@ pub enum Command {
     /// Stop a running daemon
     Stop {
         /// Folder whose daemon to stop
+        folder: PathBuf,
+    },
+    /// Rescan now and wait until peers hold this node's state (exit 1 on
+    /// timeout). Run before a container stops or a task moves.
+    Flush {
+        /// Folder of the running daemon
+        folder: PathBuf,
+        /// Peers that must confirm (default: every active peer)
+        #[arg(long, value_name = "N")]
+        peers: Option<usize>,
+        /// Give up after this long
+        #[arg(long, value_name = "SECONDS", default_value = "30")]
+        timeout_secs: u64,
+    },
+    /// Wait until peers report the same state as this node (exit 1 on
+    /// timeout). Run before a container starts on this node.
+    Wait {
+        /// Folder of the running daemon
+        folder: PathBuf,
+        /// Peers that must match (default: every active peer)
+        #[arg(long, value_name = "N")]
+        peers: Option<usize>,
+        /// Give up after this long
+        #[arg(long, value_name = "SECONDS", default_value = "30")]
+        timeout_secs: u64,
+    },
+    /// Ask the running daemon to rescan the whole folder now
+    Rescan {
+        /// Folder of the running daemon
         folder: PathBuf,
     },
     /// Dump stored sync state entries as JSON lines

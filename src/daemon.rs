@@ -331,19 +331,18 @@ pub async fn run_sync(
         let group = group.read().await;
         publish_tracker.mark_peers(&group.members());
     }
-    tokio::spawn(live::writer_loop(
-        shared.clone(),
-        live::DaemonInfo {
-            started_at_ms,
-            port: rpc_port,
-            mode: if poll {
-                format!("poll {}ms", interval_ms.max(50))
-            } else {
-                "fs-events".to_string()
-            },
-            name: name.clone(),
+    let daemon_info = live::DaemonInfo {
+        started_at_ms,
+        port: rpc_port,
+        mode: if poll {
+            format!("poll {}ms", interval_ms.max(50))
+        } else {
+            "fs-events".to_string()
         },
-    ));
+        name: name.clone(),
+    };
+    tokio::spawn(live::writer_loop(shared.clone(), daemon_info.clone()));
+    crate::control::spawn(shared.clone(), Arc::new(daemon_info));
     if status {
         tokio::spawn(status_view_loop(
             Arc::clone(&state),
@@ -380,6 +379,7 @@ pub async fn run_sync(
             _ = &mut shutdown => {
                 tracing::info!("shutdown signal received");
                 live::remove_status_file(&state_dir);
+                crate::control::remove_socket(&state_dir);
                 return Ok(());
             }
             Some(paths) = fs_rx.recv() => {
@@ -595,7 +595,7 @@ pub async fn apply_filesystem_paths(
     }
 }
 
-async fn publish_sync_state(
+pub(crate) async fn publish_sync_state(
     rpc_client: &RpcClient,
     group: Arc<RwLock<GroupState>>,
     state: &StateSnapshot,

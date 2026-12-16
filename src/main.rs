@@ -3,6 +3,7 @@
 
 mod cli;
 mod commands;
+mod control;
 mod daemon;
 mod delta;
 mod endpoints;
@@ -115,6 +116,31 @@ async fn run(cli: Cli) -> io::Result<()> {
         Command::DumpState { folder, prefix } => {
             return dump_state_cmd(&folder, prefix.as_deref());
         }
+        Command::Flush {
+            folder,
+            peers,
+            timeout_secs,
+        } => {
+            let request = control::ControlRequest::Flush {
+                min_peers: peers,
+                timeout_ms: timeout_secs.saturating_mul(1000),
+            };
+            return control_cmd(&folder, &request).await;
+        }
+        Command::Wait {
+            folder,
+            peers,
+            timeout_secs,
+        } => {
+            let request = control::ControlRequest::Wait {
+                min_peers: peers,
+                timeout_ms: timeout_secs.saturating_mul(1000),
+            };
+            return control_cmd(&folder, &request).await;
+        }
+        Command::Rescan { folder } => {
+            return control_cmd(&folder, &control::ControlRequest::Rescan).await;
+        }
         Command::Join {
             folder,
             ticket,
@@ -190,6 +216,20 @@ async fn run(cli: Cli) -> io::Result<()> {
             )
             .await?
         }
+    }
+    Ok(())
+}
+
+/// Send one control request to the running daemon, print the JSON answer,
+/// and exit non-zero when it reports failure (so scripts can gate on it).
+async fn control_cmd(folder: &std::path::Path, request: &control::ControlRequest) -> io::Result<()> {
+    let response = control::request(folder, request).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response).map_err(io::Error::other)?
+    );
+    if response["ok"] != serde_json::Value::Bool(true) {
+        std::process::exit(1);
     }
     Ok(())
 }
