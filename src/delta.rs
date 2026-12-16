@@ -225,9 +225,11 @@ pub fn plan(target: &[ChunkRef], basis: &ChunkList) -> Plan {
 /// Small FIFO cache of chunk lists keyed by content hash, so serving the
 /// same object to several peers chunks it once.
 type CacheKey = ([u8; 32], ChunkParams);
+/// Cached lists plus their insertion order (for FIFO eviction).
+type CacheInner = (HashMap<CacheKey, Arc<ChunkList>>, VecDeque<CacheKey>);
 
 pub struct ChunkCache {
-    inner: Mutex<(HashMap<CacheKey, Arc<ChunkList>>, VecDeque<CacheKey>)>,
+    inner: Mutex<CacheInner>,
     capacity: usize,
 }
 
