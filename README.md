@@ -89,6 +89,12 @@ next announcement. A peer counts once it reports the same state roots as
 this node. Under continuous writes on several nodes that may never happen,
 so use barriers at quiet moments.
 
+Without `--peers`, every active member must match, and a member that is
+down (a drained or wiped Swarm node that was never removed) makes every
+barrier time out. On Swarm, pass `--peers 1` (or a quorum) instead. A node
+that has not joined any peer yet keeps waiting until it has enough of them
+or the timeout passes; `--peers 0` succeeds without any.
+
 Raw protocol: `{"cmd":"status"}`, `{"cmd":"rescan"}`,
 `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`,
 `{"cmd":"wait","min_peers":1,"timeout_ms":30000}`. Each answer is one JSON line with `"ok"`.

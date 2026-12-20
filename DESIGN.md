@@ -159,7 +159,9 @@ drops its scan-cache entry, so a cached hash keyed by an older
 `flush` runs a full rescan under the reconcile gate, announces the new roots
 straight away, then polls every active peer with `GetRoot` (2 s timeout per
 probe, every 250 ms). It succeeds once `min_peers` peers (default: all)
-report either the roots it started with or this node's current roots. `wait`
+report either the roots it started with or this node's current roots. While
+the group has fewer active peers than needed (or none, with the default),
+it keeps polling until the deadline; `min_peers: 0` succeeds at once. `wait`
 is the same without the rescan.
 
 ## Group Keys

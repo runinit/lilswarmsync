@@ -11,8 +11,10 @@
 //! * `{"cmd":"status"}`: the same live snapshot as `.lil/status.json`.
 //! * `{"cmd":"rescan"}`: scan the whole folder now and announce changes.
 //! * `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`: rescan, then wait
-//!   until at least `min_peers` active peers (default: all) hold this
-//!   node's state. Use before a task moves to another node.
+//!   until at least `min_peers` active peers (default: all, and at least
+//!   one) hold this node's state. Use before a task moves to another node.
+//!   Until enough peers have joined, it keeps waiting; `min_peers: 0`
+//!   succeeds without any.
 //! * `{"cmd":"wait","min_peers":1,"timeout_ms":30000}`: like `flush` without
 //!   the rescan. Use before starting a task, to know the local copy has
 //!   caught up.
@@ -200,20 +202,19 @@ async fn barrier(
 
     loop {
         let peers = shared.group.read().await.active_peers();
-        let needed = match min_peers {
-            None => peers.len(),
-            Some(n) if n > peers.len() => {
-                return json!({
-                    "ok": false,
-                    "error": format!("asked for {n} peers but the group has {} active", peers.len()),
-                });
-            }
-            Some(n) => n,
-        };
+        // A node that has not joined anyone yet (or a group smaller than
+        // asked for) keeps waiting: peers may still join before the deadline.
+        // Only an explicit `--peers 0` succeeds without any peer.
+        let needed = min_peers.unwrap_or(peers.len());
+        let enough_members = needed <= peers.len() && (needed > 0 || min_peers.is_some());
         let current = roots(&StateSnapshot::from_state(&*shared.state.read().await));
-        let (matched, lagging) = probe(shared, &peers, target, current).await;
+        let (matched, lagging) = if enough_members {
+            probe(shared, &peers, target, current).await
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let waited_ms = started.elapsed().as_millis() as u64;
-        if matched.len() >= needed {
+        if enough_members && matched.len() >= needed {
             return json!({
                 "ok": true,
                 "state_root": hex(current.0),
@@ -223,9 +224,18 @@ async fn barrier(
             });
         }
         if Instant::now() >= deadline {
+            let error = if enough_members {
+                format!("timed out: {} of {needed} peers in sync", matched.len())
+            } else {
+                format!(
+                    "timed out: needed {} peers but the group has {} active",
+                    needed.max(1),
+                    peers.len()
+                )
+            };
             return json!({
                 "ok": false,
-                "error": format!("timed out: {} of {needed} peers in sync", matched.len()),
+                "error": error,
                 "matched": matched,
                 "lagging": lagging,
                 "waited_ms": waited_ms,
