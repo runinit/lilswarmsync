@@ -396,6 +396,8 @@ fn entry_dump_json(entry: &Entry) -> io::Result<String> {
         "target": entry.symlink_target,
         "size": entry.size,
         "mode": entry.mode,
+        "owner": entry.meta.owner.map(|(uid, gid)| serde_json::json!({ "uid": uid, "gid": gid })),
+        "mtime_ms": entry.meta.mtime_ms,
         "lamport": entry.version.lamport,
         "origin": entry.version.origin,
     }))
@@ -575,6 +577,38 @@ pub fn acquire_daemon_lock(state_dir: &Path) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dump_state_shows_owner_and_mtime() {
+        let mut entry = Entry {
+            path: "a.txt".to_string(),
+            kind: EntryKind::File,
+            content_hash: None,
+            symlink_target: None,
+            size: 0,
+            mode: None,
+            meta: crate::entries::FileMeta {
+                owner: Some((1000, 100)),
+                mtime_ms: Some(42),
+            },
+            version: crate::entries::Version {
+                lamport: 1,
+                origin: "n".to_string(),
+            },
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&entry_dump_json(&entry).unwrap()).unwrap();
+        assert_eq!(
+            json["owner"],
+            serde_json::json!({ "uid": 1000, "gid": 100 })
+        );
+        assert_eq!(json["mtime_ms"], 42);
+
+        entry.meta = crate::entries::FileMeta::default();
+        let json: serde_json::Value =
+            serde_json::from_str(&entry_dump_json(&entry).unwrap()).unwrap();
+        assert!(json["owner"].is_null() && json["mtime_ms"].is_null());
+    }
 
     fn list_tree(root: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
         let mut out = Vec::new();
