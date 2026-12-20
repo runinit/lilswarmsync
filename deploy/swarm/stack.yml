@@ -7,7 +7,22 @@
 #
 # Deploying the stack as "lilswarmsync" names the service lilswarmsync_lilswarmsync,
 # so tasks.lilswarmsync_lilswarmsync resolves to every task's overlay address.
+# Deployed under another stack name, change LILSWARMSYNC_SEEDS to match
+# (a seed that does not resolve is logged as a warning).
 # Check from inside a task with: getent hosts tasks.lilswarmsync_lilswarmsync
+#
+# Application containers: mount a subfolder, e.g. /var/lib/lilvol/myapp,
+# not /var/lib/lilvol itself. The top folder holds .lil (this node's private
+# key and control socket), and many images refuse a data directory that is
+# not empty.
+#
+# Barriers: run `lilswarmsync flush|wait /var/lib/lilvol --peers 1` on the
+# host (as root). Without --peers, every member must answer, and one drained
+# node blocks them.
+#
+# Large trees: the root daemon shares the host's inotify limit for uid 0.
+# Raise fs.inotify.max_user_watches on every node if startup fails with
+# "No space left on device".
 
 services:
   lilswarmsync:
@@ -16,6 +31,8 @@ services:
     environment:
       LILSWARMSYNC_GROUP_KEY_FILE: /run/secrets/lilswarmsync_group_key
       LILSWARMSYNC_SEEDS: tasks.lilswarmsync_lilswarmsync:7420
+      # Shown in `status` and `peers` on the other nodes.
+      LILSWARMSYNC_NAME: "{{.Node.Hostname}}"
       RUST_LOG: info
     secrets:
       - lilswarmsync_group_key
@@ -30,15 +47,20 @@ services:
     stop_grace_period: 30s
     deploy:
       mode: global
+      # No service VIP: peers connect to each other's task addresses, and
+      # a VIP would only add an address that reaches a random task.
+      endpoint_mode: dnsrr
       restart_policy:
         condition: any
 
 networks:
   lilswarmsync:
     driver: overlay
-    # Traffic is already Noise-encrypted; this only hides metadata.
-    driver_opts:
-      encrypted: "true"
+    # Traffic is already Noise-encrypted. To also hide metadata, add
+    #   driver_opts:
+    #     encrypted: "true"
+    # which needs IP protocol 50 (ESP) open between nodes, in addition to
+    # the usual Swarm ports (TCP 2377, TCP/UDP 7946, UDP 4789).
 
 secrets:
   lilswarmsync_group_key:

@@ -85,7 +85,7 @@ pub enum Command {
         /// Folder to sync
         folder: PathBuf,
         /// Human-readable name for this node
-        #[arg(long)]
+        #[arg(long, env = "LILSWARMSYNC_NAME")]
         name: Option<String>,
         /// Use periodic polling instead of filesystem events
         #[arg(long)]
@@ -107,7 +107,7 @@ pub enum Command {
         /// Folder to sync
         folder: PathBuf,
         /// Human-readable name for this node
-        #[arg(long)]
+        #[arg(long, env = "LILSWARMSYNC_NAME")]
         name: Option<String>,
         /// Use periodic polling instead of filesystem events
         #[arg(long)]
@@ -146,7 +146,7 @@ pub enum Command {
         /// 86-character base62 ticket from `lilswarmsync invite`
         ticket: String,
         /// Human-readable name for this node
-        #[arg(long)]
+        #[arg(long, env = "LILSWARMSYNC_NAME")]
         name: Option<String>,
         /// Exit after joining instead of starting the sync daemon
         #[arg(long)]

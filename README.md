@@ -131,6 +131,11 @@ one lilswarmsync task per node (`mode: global`) over a bind-mounted
 `/var/lib/lilvol`, with the group key as a Docker secret and seeds from
 Swarm DNS. These two files have not been tested on a real Swarm yet.
 
+Mount a subfolder such as `/var/lib/lilvol/myapp` into application
+containers, not `/var/lib/lilvol` itself: the top folder holds `.lil`, with
+the node's private key and control socket. The stack file's comments cover
+the stack name, firewall ports, barriers and inotify limits.
+
 ### Compatibility
 
 - **Wire protocol:** new RPCs (`GetChunkList`, `GetChunks`, `KeyJoin`), a new
@@ -241,7 +246,9 @@ lilswarmsync keygen
 
 `start`, `watch` and `join` also take `--group-key-file`, `--seed` and
 `--no-preserve-owner` (environment: `LILSWARMSYNC_GROUP_KEY_FILE`,
-`LILSWARMSYNC_SEEDS`, `LILSWARMSYNC_NO_PRESERVE_OWNER`).
+`LILSWARMSYNC_SEEDS`, `LILSWARMSYNC_NO_PRESERVE_OWNER`). `--name` can also be
+set with `LILSWARMSYNC_NAME`, which lets a Swarm stack use
+`{{.Node.Hostname}}`.
 
 - `start` forks into the background; logs go to `<folder>/.lil/sync.log`.
 - `status` is read-only. With a running daemon it also shows uptime, port,
