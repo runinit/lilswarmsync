@@ -16,9 +16,11 @@
 # key and control socket), and many images refuse a data directory that is
 # not empty.
 #
-# Barriers: run `lilswarmsync flush|wait /var/lib/lilvol --peers 1` on the
-# host (as root). Without --peers, every member must answer, and one drained
-# node blocks them.
+# Barriers: run `lilswarmsync flush|wait /data --peers 1` in the local task
+# (docker exec), or against /var/lib/lilvol on the host as root. Without
+# --peers, every member must answer, and one drained node blocks them.
+#
+# Step-by-step test guide: deploy/swarm/TESTING.md
 #
 # Large trees: the root daemon shares the host's inotify limit for uid 0.
 # Raise fs.inotify.max_user_watches on every node if startup fails with
@@ -26,7 +28,10 @@
 
 services:
   lilswarmsync:
-    image: lilswarmsync:0.6.0
+    # Every node must be able to pull this image: push it to a registry and
+    # `export LILSWARMSYNC_IMAGE=registry.example.com/lilswarmsync:<tag>`
+    # in the shell that runs `docker stack deploy` (.env files are ignored).
+    image: ${LILSWARMSYNC_IMAGE:-lilswarmsync:0.6.0}
     command: ["watch", "/data", "--port", "7420"]
     environment:
       LILSWARMSYNC_GROUP_KEY_FILE: /run/secrets/lilswarmsync_group_key

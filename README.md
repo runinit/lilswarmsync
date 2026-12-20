@@ -136,6 +136,8 @@ Mount a subfolder such as `/var/lib/lilvol/myapp` into application
 containers, not `/var/lib/lilvol` itself: the top folder holds `.lil`, with
 the node's private key and control socket. The stack file's comments cover
 the stack name, firewall ports, barriers and inotify limits.
+[`deploy/swarm/TESTING.md`](deploy/swarm/TESTING.md) walks through building,
+deploying and testing on a real Swarm.
 
 ### Compatibility
 
