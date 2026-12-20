@@ -125,6 +125,13 @@ impl GroupState {
             .is_some_and(|entry| entry.status == MemberStatus::Active)
     }
 
+    /// Whether `peer` is in the ledger as removed.
+    pub fn is_removed_member(&self, peer: &NodeId) -> bool {
+        self.members
+            .get(&peer.to_string())
+            .is_some_and(|entry| entry.status == MemberStatus::Removed)
+    }
+
     pub fn is_known_member(&self, peer: &NodeId) -> bool {
         self.members.contains_key(&peer.to_string())
     }
@@ -431,6 +438,17 @@ mod tests {
 
     fn node(byte: u8) -> NodeId {
         NodeId::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn removed_members_are_reported_as_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut group = GroupState::load_or_init(tmp.path().join("peers.json"), node(1)).unwrap();
+        group.add_active_peer(node(2)).unwrap();
+        assert!(!group.is_removed_member(&node(2)));
+        assert!(!group.is_removed_member(&node(3)), "unknown is not removed");
+        group.remove_peer(&node(2).to_string()).unwrap();
+        assert!(group.is_removed_member(&node(2)));
     }
 
     #[test]

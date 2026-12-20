@@ -1134,6 +1134,15 @@ async fn handle_request(
                 };
             }
             let mut group = group.write().await;
+            // A removed node stays removed even if it still holds the key;
+            // only an invite ticket (an operator's decision) re-admits it.
+            if group.is_removed_member(&peer) {
+                tracing::warn!("rejected group-key join from removed peer {peer} at {source_ip}");
+                return ResponseMessage::JoinRejected {
+                    request_id,
+                    reason: "this node was removed from the group".to_string(),
+                };
+            }
             match group.add_active_peer(peer) {
                 Ok(added) => {
                     if added {

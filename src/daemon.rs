@@ -527,6 +527,11 @@ async fn key_join_loop(
                     Ok(Ok(None)) => {
                         own_addrs.insert(addr);
                     }
+                    Ok(Ok(Some((peer, _)))) if group.read().await.is_removed_member(&peer) => {
+                        tracing::debug!(
+                            "seed {seed} ({addr}) is removed peer {peer}; not re-adding"
+                        );
+                    }
                     Ok(Ok(Some((peer, members)))) => {
                         let endpoint = endpoints::format_endpoint(addr.ip(), addr.port());
                         endpoints::merge_peer_endpoints(

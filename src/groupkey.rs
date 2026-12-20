@@ -15,8 +15,10 @@
 //! checks the responder's proof before trusting its member list, so a rogue
 //! node answering at a seed address cannot feed it a fake group.
 //!
-//! Holding the key *is* membership: a node removed with `lilswarmsync remove`
-//! that still has the key will rejoin. To evict a node, rotate the key.
+//! A node removed with `lilswarmsync remove` is refused even with the key,
+//! and the seed loop does not re-add it; only an invite ticket re-admits
+//! that node ID. The key still admits any *new* node ID, so a removed
+//! node that can mint a fresh identity is only kept out by rotating the key.
 
 use std::io;
 use std::path::Path;

@@ -167,11 +167,12 @@ is the same without the rescan.
 `key = BLAKE3.derive_key("lilswarmsync group key v1", secret)`. A joiner
 sends `MAC(key, "lilswarmsync-key-join" ‖ joiner ‖ responder)`. The responder
 checks it against the authenticated Noise peer and its own ID, adds the
-joiner (reactivating it if it was removed), and returns the ledger together
+joiner (refusing an ID the ledger marks removed), and returns the ledger together
 with `MAC(key, "lilswarmsync-key-accept" ‖ joiner ‖ responder)`. The joiner
 checks that before merging the ledger. A background loop re-resolves the
 seeds every 30 s and key-joins any address that isn't this node or a known
-active member's endpoint.
+active member's endpoint; a responder the ledger marks removed is not
+re-added.
 
 ## Applying Remote Changes
 

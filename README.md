@@ -106,9 +106,17 @@ re-resolved every 30 s and every address is tried, so a Swarm DNS name such
 as `tasks.<service>` finds all tasks. Joining is a mutual proof: each side
 MACs the key over both node IDs, and the joiner checks the responder's proof
 before trusting its member list. Nodes that start together converge, because
-member lists merge by Lamport clock. **Holding the key is membership**: a
-node removed with `lilswarmsync remove` rejoins if it still has the key, so rotate
-the key to evict one. Invite tickets still work alongside.
+member lists merge by Lamport clock. Invite tickets still work alongside.
+
+A node removed with `lilswarmsync remove` stays removed: key joins from its
+node ID are refused, and the seed loop does not re-add it. Only an invite
+ticket re-admits that ID. To evict a node:
+
+1. Stop it first. A node that is still running can key-join a member that
+   has not heard of the removal yet, and the newer join wins.
+2. Run `lilswarmsync remove <folder> <node-id>` on any member.
+3. If whoever controls that node could start it again with a fresh identity
+   (a wiped `.lil`), rotate the key: the key admits any new node ID.
 
 ### Docker Swarm
 
