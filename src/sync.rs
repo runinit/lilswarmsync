@@ -570,7 +570,7 @@ async fn download_object(
                     );
                     return Ok(());
                 }
-                Err(err) => tracing::debug!(
+                Err(err) => tracing::info!(
                     "delta transfer of {} failed, falling back to full: {err}",
                     entry.path
                 ),

@@ -488,6 +488,41 @@ pub async fn run_sync(
 /// How often seeds are re-resolved and unknown addresses tried.
 const KEY_JOIN_INTERVAL: Duration = Duration::from_secs(30);
 const KEY_JOIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A failing seed is reported at `warn` at most this often, then at `debug`.
+const KEY_JOIN_WARN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Rate-limits seed-loop warnings per seed or address, so a misconfigured
+/// seed is visible at `info` without repeating every round.
+#[derive(Default)]
+struct SeedWarnings {
+    last: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl SeedWarnings {
+    fn report(&mut self, key: String, message: std::fmt::Arguments<'_>) {
+        if self.due(key, std::time::Instant::now()) {
+            tracing::warn!("{message}");
+        } else {
+            tracing::debug!("{message}");
+        }
+    }
+
+    /// Whether `key` should warn now; records the warning if so.
+    fn due(&mut self, key: String, now: std::time::Instant) -> bool {
+        let due = self
+            .last
+            .get(&key)
+            .is_none_or(|at| now.duration_since(*at) >= KEY_JOIN_WARN_INTERVAL);
+        if due {
+            self.last.insert(key, now);
+        }
+        due
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.last.remove(key);
+    }
+}
 
 /// Keep joining through the seed list with the group key: resolve every
 /// seed, skip addresses that already belong to an active member (or to this
@@ -503,13 +538,20 @@ async fn key_join_loop(
     events: mpsc::UnboundedSender<rpc::RpcEvent>,
 ) {
     let mut own_addrs = std::collections::HashSet::new();
+    let mut warnings = SeedWarnings::default();
     loop {
         for seed in &seeds {
             let addrs: Vec<std::net::SocketAddr> =
                 match tokio::net::lookup_host(seed.as_str()).await {
-                    Ok(addrs) => addrs.collect(),
+                    Ok(addrs) => {
+                        warnings.clear(seed);
+                        addrs.collect()
+                    }
                     Err(err) => {
-                        tracing::debug!("seed {seed} did not resolve: {err}");
+                        warnings.report(
+                            seed.clone(),
+                            format_args!("seed {seed} did not resolve: {err}"),
+                        );
                         continue;
                     }
                 };
@@ -533,6 +575,7 @@ async fn key_join_loop(
                         );
                     }
                     Ok(Ok(Some((peer, members)))) => {
+                        warnings.clear(&addr.to_string());
                         let endpoint = endpoints::format_endpoint(addr.ip(), addr.port());
                         endpoints::merge_peer_endpoints(
                             &address_book,
@@ -566,8 +609,14 @@ async fn key_join_loop(
                             }
                         }
                     }
-                    Ok(Err(err)) => tracing::debug!("key join via {seed} ({addr}) failed: {err}"),
-                    Err(_) => tracing::debug!("key join via {seed} ({addr}) timed out"),
+                    Ok(Err(err)) => warnings.report(
+                        addr.to_string(),
+                        format_args!("key join via {seed} ({addr}) failed: {err}"),
+                    ),
+                    Err(_) => warnings.report(
+                        addr.to_string(),
+                        format_args!("key join via {seed} ({addr}) timed out"),
+                    ),
                 }
             }
         }
@@ -1286,6 +1335,18 @@ mod tests {
     use super::*;
     use crate::state::FolderState;
     use std::fs;
+
+    #[test]
+    fn seed_warnings_repeat_only_after_the_interval_or_a_success() {
+        let mut warnings = SeedWarnings::default();
+        let start = std::time::Instant::now();
+        assert!(warnings.due("seed".into(), start));
+        assert!(!warnings.due("seed".into(), start + Duration::from_secs(30)));
+        assert!(warnings.due("other".into(), start), "keys are independent");
+        assert!(warnings.due("seed".into(), start + KEY_JOIN_WARN_INTERVAL));
+        warnings.clear("seed");
+        assert!(warnings.due("seed".into(), start + KEY_JOIN_WARN_INTERVAL));
+    }
 
     #[test]
     fn filesystem_tree_hint_stays_under_budget() {
