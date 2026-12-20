@@ -477,17 +477,12 @@ impl FolderState {
         let dest = self.root.join(&remote.path);
         // A synced regular file is replaced atomically by the rename.
         self.clear_for_install(&remote.path, true)?;
-        // Set times and owner on the private temp file, before it becomes
-        // visible; rename preserves both.
+        // Set times, owner and mode on the private temp file, before it
+        // becomes visible; rename preserves all three. Mode goes last: the
+        // mtime needs a writable file and a chown clears setuid bits.
         apply_file_meta(tmp_path, &remote.meta)?;
+        set_mode(tmp_path, sanitize_remote_mode(remote.mode))?;
         fs::rename(tmp_path, &dest)?;
-
-        #[cfg(unix)]
-        if let Some(m) = sanitize_remote_mode(remote.mode) {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(m))?;
-        }
-
         Ok(())
     }
 
@@ -1986,6 +1981,44 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o6000, 0, "setuid/setgid bits must be stripped");
         assert_eq!(mode & 0o777, 0o755, "permission bits must be preserved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installs_read_only_remote_file_with_mode_and_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
+        let bytes = b"secret\n";
+        let mtime_ms = 1_600_000_000_123;
+        let remote = Entry {
+            path: "secret.txt".to_string(),
+            kind: EntryKind::File,
+            content_hash: Some(*blake3::hash(bytes).as_bytes()),
+            symlink_target: None,
+            size: bytes.len() as u64,
+            mode: Some(0o400),
+            meta: crate::entries::FileMeta {
+                owner: None,
+                mtime_ms: Some(mtime_ms),
+            },
+            version: Version {
+                lamport: 10,
+                origin: "node-b".to_string(),
+            },
+        };
+
+        let tmp_path = state.tmp_recv_path(&remote);
+        fs::write(&tmp_path, bytes).unwrap();
+        state.apply_remote_entry(remote, Some(&tmp_path)).unwrap();
+
+        let meta = fs::symlink_metadata(tmp.path().join("secret.txt")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o400);
+        assert_eq!(
+            crate::entries::system_time_ms(meta.modified().unwrap()),
+            Some(mtime_ms)
+        );
     }
 
     #[cfg(unix)]
