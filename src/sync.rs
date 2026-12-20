@@ -141,6 +141,24 @@ impl DownloadCoordinator {
             .insert(DownloadTarget::from_entry(entry))
     }
 
+    /// If the caller is the slot's only participant, detach the slot so no
+    /// later request can join it, and hand over the shared file so it can be
+    /// moved instead of copied.
+    fn take_if_sole(&self, content_hash: [u8; 32], slot: &Arc<DownloadSlot>) -> Option<PathBuf> {
+        let mut active = self.active.lock().expect("download coordinator poisoned");
+        let mut state = slot.state.lock().expect("download slot poisoned");
+        if state.waiters != 1 {
+            return None;
+        }
+        if active
+            .get(&content_hash)
+            .is_some_and(|active_slot| Arc::ptr_eq(active_slot, slot))
+        {
+            active.remove(&content_hash);
+        }
+        state.tmp_path.take()
+    }
+
     fn release(&self, content_hash: [u8; 32], slot: &Arc<DownloadSlot>) -> Option<PathBuf> {
         let mut active = self.active.lock().expect("download coordinator poisoned");
         let mut state = slot.state.lock().expect("download slot poisoned");
@@ -363,7 +381,7 @@ async fn reconcile_entries(
 
     // Phase 2: apply non-file entries immediately; download file entries in parallel.
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
-    let mut join_set: JoinSet<io::Result<(crate::state::Entry, Option<PathBuf>)>> = JoinSet::new();
+    let mut join_set: JoinSet<io::Result<(crate::state::Entry, Option<RecvTmp>)>> = JoinSet::new();
 
     let mut non_file_batch: Vec<(crate::state::Entry, Option<PathBuf>)> = Vec::new();
     for entry in to_apply {
@@ -405,15 +423,21 @@ async fn reconcile_entries(
 
     // Phase 3: collect file entries as their downloads complete, then apply
     // them in one batch (one tree update and one index save per node).
-    let mut file_batch: Vec<(crate::state::Entry, Option<PathBuf>)> = Vec::new();
+    // On an error, dropping `file_batch` and `join_set` (which aborts the
+    // remaining downloads) deletes every received but uninstalled file.
+    let mut file_batch: Vec<(crate::state::Entry, RecvTmp)> = Vec::new();
     while let Some(result) = join_set.join_next().await {
         let (entry, tmp_path) = result.map_err(io::Error::other)??;
         let Some(tmp_path) = tmp_path else {
             continue;
         };
-        file_batch.push((entry, Some(tmp_path)));
+        file_batch.push((entry, tmp_path));
     }
     if !file_batch.is_empty() {
+        let file_batch = file_batch
+            .into_iter()
+            .map(|(entry, tmp)| (entry, Some(tmp.into_path())))
+            .collect();
         let mut state = ctx.state.write().await;
         for change in state.apply_remote_entries(file_batch)? {
             log_applied(&change);
@@ -432,7 +456,7 @@ async fn fetch_object_once(
     content_hash: [u8; 32],
     expected_size: u64,
     entry: &crate::state::Entry,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<Option<RecvTmp>> {
     let lease = downloads.acquire_lease(content_hash);
     let slot = &lease.slot;
 
@@ -481,12 +505,40 @@ async fn fetch_object_once(
         return Ok(None);
     }
 
-    let own_tmp_path = state.read().await.tmp_recv_path(entry);
-    let materialized = materialize_shared_object(&shared_tmp_path, &own_tmp_path).await;
-    if materialized.is_err() {
-        let _ = tokio::fs::remove_file(&own_tmp_path).await;
+    let own_tmp = RecvTmp::new(state.read().await.tmp_recv_path(entry));
+    match downloads.take_if_sole(content_hash, slot) {
+        // Nobody else can claim this download any more: move it.
+        Some(shared) => tokio::fs::rename(&shared, own_tmp.path()).await?,
+        None => materialize_shared_object(&shared_tmp_path, own_tmp.path()).await?,
     }
-    materialized.map(|_| Some(own_tmp_path))
+    Ok(Some(own_tmp))
+}
+
+/// A received object waiting to be installed. The file is deleted when the
+/// guard is dropped (an error or an aborted task) unless `into_path` hands
+/// it over first.
+struct RecvTmp(Option<PathBuf>);
+
+impl RecvTmp {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &PathBuf {
+        self.0.as_ref().expect("recv tmp already taken")
+    }
+
+    fn into_path(mut self) -> PathBuf {
+        self.0.take().expect("recv tmp already taken")
+    }
+}
+
+impl Drop for RecvTmp {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Fetch an object into `dest`, as a delta against the local copy of the
@@ -535,9 +587,9 @@ async fn materialize_shared_object(
 ) -> io::Result<()> {
     // These files are renamed into independent user-visible destinations.
     // Sharing a writable inode would couple subsequent edits and permissions.
-    tokio::fs::copy(shared_tmp_path, own_tmp_path)
-        .await
-        .map(|_| ())
+    tokio::fs::copy(shared_tmp_path, own_tmp_path).await?;
+    // The copy must be durable before it is renamed into place.
+    tokio::fs::File::open(own_tmp_path).await?.sync_all().await
 }
 
 fn log_applied(change: &Change) {
@@ -668,6 +720,46 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn sole_participant_takes_the_shared_file_and_detaches_the_slot() {
+        let coordinator = DownloadCoordinator::default();
+        let hash = [8; 32];
+        let (slot, _) = coordinator.acquire(hash);
+        slot.state.lock().unwrap().tmp_path = Some(PathBuf::from("shared"));
+
+        let (other, _) = coordinator.acquire(hash);
+        assert!(
+            coordinator.take_if_sole(hash, &slot).is_none(),
+            "two participants must copy"
+        );
+        assert!(coordinator.release(hash, &other).is_none());
+
+        assert_eq!(
+            coordinator.take_if_sole(hash, &slot),
+            Some(PathBuf::from("shared"))
+        );
+        // A new request for the same object starts its own download.
+        assert!(coordinator.active.lock().unwrap().is_empty());
+        // Releasing afterwards must not delete the moved file.
+        assert!(coordinator.release(hash, &slot).is_none());
+    }
+
+    #[test]
+    fn recv_tmp_deletes_unless_handed_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dropped = tmp.path().join("dropped");
+        let kept = tmp.path().join("kept");
+        std::fs::write(&dropped, "x").unwrap();
+        std::fs::write(&kept, "x").unwrap();
+
+        drop(RecvTmp::new(dropped.clone()));
+        let handed = RecvTmp::new(kept.clone()).into_path();
+
+        assert!(!dropped.exists());
+        assert_eq!(handed, kept);
+        assert!(kept.exists());
     }
 
     #[test]
