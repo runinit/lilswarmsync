@@ -156,6 +156,8 @@ drops its scan-cache entry, so a cached hash keyed by an older
 ## Control Socket
 
 `.lil/control.sock` (0600) accepts one JSON request line per connection.
+`ping` is answered without taking any state lock, so a health check passes
+during a long scan but fails if the daemon's runtime stops answering.
 `flush` runs a full rescan under the reconcile gate, announces the new roots
 straight away, then polls every active peer with `GetRoot` (2 s timeout per
 probe, every 250 ms). It succeeds once `min_peers` peers (default: all)

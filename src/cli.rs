@@ -36,6 +36,7 @@ impl Cli {
                 | Command::Flush { .. }
                 | Command::Wait { .. }
                 | Command::Rescan { .. }
+                | Command::Ping { .. }
                 | Command::Keygen
         )
     }
@@ -212,6 +213,15 @@ pub enum Command {
     Rescan {
         /// Folder of the running daemon
         folder: PathBuf,
+    },
+    /// Check that the daemon answers on its control socket (exit 1 if not);
+    /// for container health checks
+    Ping {
+        /// Folder of the running daemon
+        folder: PathBuf,
+        /// Give up after this long
+        #[arg(long, value_name = "SECONDS", default_value = "5")]
+        timeout_secs: u64,
     },
     /// Dump stored sync state entries as JSON lines
     DumpState {

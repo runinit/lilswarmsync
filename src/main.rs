@@ -146,6 +146,28 @@ async fn run(cli: Cli) -> io::Result<()> {
         Command::Rescan { folder } => {
             return control_cmd(&folder, &control::ControlRequest::Rescan).await;
         }
+        Command::Ping {
+            folder,
+            timeout_secs,
+        } => {
+            let limit = std::time::Duration::from_secs(timeout_secs);
+            let response = tokio::time::timeout(
+                limit,
+                control::request(&folder, &control::ControlRequest::Ping),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("daemon did not answer within {timeout_secs}s"),
+                )
+            })??;
+            if response["ok"] != serde_json::Value::Bool(true) {
+                return Err(io::Error::other(format!("daemon answered {response}")));
+            }
+            println!("ok");
+            return Ok(());
+        }
         Command::Join {
             folder,
             ticket,

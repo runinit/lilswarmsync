@@ -8,6 +8,8 @@
 //!
 //! Requests:
 //!
+//! * `{"cmd":"ping"}`: answered at once without touching sync state; for
+//!   health checks.
 //! * `{"cmd":"status"}`: the same live snapshot as `.lil/status.json`.
 //! * `{"cmd":"rescan"}`: scan the whole folder now and announce changes.
 //! * `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`: rescan, then wait
@@ -49,6 +51,7 @@ const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlRequest {
+    Ping,
     Status,
     Rescan,
     Flush {
@@ -135,6 +138,7 @@ async fn serve(stream: UnixStream, shared: &DaemonShared, info: &DaemonInfo) -> 
 
 async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInfo) -> Value {
     match request {
+        ControlRequest::Ping => json!({ "ok": true }),
         ControlRequest::Status => {
             let status = crate::live::collect(shared, info).await;
             json!({ "ok": true, "status": status })
@@ -318,6 +322,10 @@ mod tests {
                 min_peers: Some(1),
                 timeout_ms: 5
             }
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(r#"{"cmd":"ping"}"#).unwrap(),
+            ControlRequest::Ping
         );
         assert!(serde_json::from_str::<ControlRequest>(r#"{"cmd":"rm -rf"}"#).is_err());
     }

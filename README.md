@@ -77,9 +77,10 @@ request per connection:
 lilswarmsync flush <folder> [--peers N] [--timeout-secs 30]   # rescan now, wait for N peers to hold it
 lilswarmsync wait  <folder> [--peers N] [--timeout-secs 30]   # wait until N peers match this node
 lilswarmsync rescan <folder>
+lilswarmsync ping   <folder> [--timeout-secs 5]                # health check: does the daemon answer?
 ```
 
-Both exit 1 on timeout, so they can gate scripts:
+`flush` and `wait` exit 1 on timeout, so they can gate scripts:
 - **Before a container stops or a Swarm task moves**, run `flush`, so data written
   just before the stop is not lost.
 - **Before a container starts**, run `wait`, so it doesn't start on a stale copy.
@@ -95,7 +96,7 @@ barrier time out. On Swarm, pass `--peers 1` (or a quorum) instead. A node
 that has not joined any peer yet keeps waiting until it has enough of them
 or the timeout passes; `--peers 0` succeeds without any.
 
-Raw protocol: `{"cmd":"status"}`, `{"cmd":"rescan"}`,
+Raw protocol: `{"cmd":"ping"}`, `{"cmd":"status"}`, `{"cmd":"rescan"}`,
 `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`,
 `{"cmd":"wait","min_peers":1,"timeout_ms":30000}`. Each answer is one JSON line with `"ok"`.
 
@@ -201,7 +202,7 @@ State is stored inside the synced folder under `.lil/`:
 | `entries.bin` | Persisted entry index (survives restarts) |
 | `lamport` | Persisted Lamport clock |
 | `gc-watermark.bin` | Persisted tombstone garbage-collection watermark |
-| `control.sock` | Local control socket (flush, wait, rescan, status) |
+| `control.sock` | Local control socket (ping, flush, wait, rescan, status) |
 
 ## Adding a Second Node
 
@@ -241,6 +242,7 @@ lilswarmsync remove <folder> <id>
 lilswarmsync flush  <folder> [--peers N] [--timeout-secs S]
 lilswarmsync wait   <folder> [--peers N] [--timeout-secs S]
 lilswarmsync rescan <folder>
+lilswarmsync ping   <folder> [--timeout-secs S]
 lilswarmsync keygen
 ```
 
