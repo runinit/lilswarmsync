@@ -2,8 +2,11 @@
 //! detection (hash-after-stable-mtime), symlink reading, and event-path
 //! canonicalisation for incremental updates.
 //!
-//! A local, best-effort size+mtime cache (`.lil/scan-cache.bin`) lets
-//! rescans skip re-hashing files whose stat data is unchanged.
+//! A local, best-effort stat cache (`.lil/scan-cache-v2.bin`) lets
+//! rescans skip re-hashing files whose stat data is unchanged. The key
+//! includes ctime, inode and device (Unix) alongside size and mtime, so
+//! an edit that preserves size and restores mtime (tar, `rsync -t`)
+//! still misses the cache: ctime cannot be set from userspace.
 
 use crate::entries::{Entry, EntryKind, placeholder_version, validate_symlink_target};
 use crate::ignore::{IgnorePattern, load_ignore_patterns, should_ignore};
@@ -18,7 +21,9 @@ const FILE_STABLE_AGE: Duration = Duration::from_secs(1);
 pub(crate) const FILE_STABILITY_PAUSE: Duration = Duration::from_millis(250);
 pub(crate) const FILE_STABILITY_ATTEMPTS: usize = 8;
 
-const SCAN_CACHE_FILE: &str = "scan-cache.bin";
+const SCAN_CACHE_FILE: &str = "scan-cache-v2.bin";
+/// Pre-v2 cache (size+mtime only); deleted on load, never read.
+const SCAN_CACHE_FILE_V1: &str = "scan-cache.bin";
 
 pub(crate) struct ScanResult {
     pub(crate) entries: BTreeMap<String, Entry>,
@@ -36,11 +41,31 @@ pub(crate) struct ObservedFile {
 struct CachedFile {
     size: u64,
     mtime: SystemTime,
+    /// `(ctime_secs, ctime_nanos, inode, device)` on Unix; zeros elsewhere,
+    /// where the key falls back to size+mtime.
+    stat_key: (i64, i64, u64, u64),
     content_hash: [u8; 32],
 }
 
+#[cfg(unix)]
+fn stat_key(metadata: &fs::Metadata) -> (i64, i64, u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.ino(),
+        metadata.dev(),
+    )
+}
+
+#[cfg(not(unix))]
+fn stat_key(_metadata: &fs::Metadata) -> (i64, i64, u64, u64) {
+    (0, 0, 0, 0)
+}
+
 /// Local cache of content hashes keyed by relative path and validated by
-/// size + mtime, so unchanged files are not re-read on every rescan. Purely
+/// size, mtime, ctime, inode and device, so unchanged files are not
+/// re-read on every rescan. Purely
 /// an optimisation: it never crosses the wire, and losing or corrupting it
 /// only costs re-hashing. Files modified within the last `FILE_STABLE_AGE`
 /// are never served from the cache (mtime granularity could hide a write in
@@ -54,6 +79,9 @@ pub(crate) struct ScanCache {
 
 impl ScanCache {
     pub(crate) fn load(state_dir: &Path) -> Self {
+        // The v1 key (size+mtime) could vouch for changed content; make
+        // sure no older binary sharing this state dir resurrects it.
+        let _ = fs::remove_file(state_dir.join(SCAN_CACHE_FILE_V1));
         fs::read(state_dir.join(SCAN_CACHE_FILE))
             .ok()
             .and_then(|bytes| bincode::deserialize(&bytes).ok())
@@ -95,18 +123,22 @@ impl ScanCache {
         }
         let cached = self.files.get(relative)?;
         let mtime = metadata.modified().ok()?;
-        (cached.size == metadata.len() && cached.mtime == mtime).then_some(cached.content_hash)
+        (cached.size == metadata.len()
+            && cached.mtime == mtime
+            && cached.stat_key == stat_key(metadata))
+        .then_some(cached.content_hash)
     }
 
-    fn record(&mut self, relative: &str, size: u64, mtime: Option<SystemTime>, hash: [u8; 32]) {
-        let Some(mtime) = mtime else {
+    fn record(&mut self, relative: &str, metadata: &fs::Metadata, hash: [u8; 32]) {
+        let Ok(mtime) = metadata.modified() else {
             return;
         };
         self.files.insert(
             relative.to_string(),
             CachedFile {
-                size,
+                size: metadata.len(),
                 mtime,
+                stat_key: stat_key(metadata),
                 content_hash: hash,
             },
         );
@@ -115,7 +147,7 @@ impl ScanCache {
 }
 
 /// Observe a file, serving the content hash from the scan cache when its
-/// size and mtime are unchanged, and recording fresh observations back into
+/// stat key is unchanged, and recording fresh observations back into
 /// the cache.
 pub(crate) fn observe_file_cached(
     path: &Path,
@@ -133,11 +165,10 @@ pub(crate) fn observe_file_cached(
         }));
     }
     let observed = observe_file_when_stable(path, metadata, wait_for_recent)?;
-    if let Some(observed) = &observed {
-        let mtime = fs::symlink_metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        cache.record(relative, observed.size, mtime, observed.content_hash);
+    if let Some(observed) = &observed
+        && let Ok(metadata) = fs::symlink_metadata(path)
+    {
+        cache.record(relative, &metadata, observed.content_hash);
     }
     Ok(observed)
 }
@@ -406,7 +437,7 @@ mod tests {
 
         let poisoned = [7u8; 32];
         let mut cache = ScanCache::default();
-        cache.record("a.txt", metadata.len(), metadata.modified().ok(), poisoned);
+        cache.record("a.txt", &metadata, poisoned);
 
         let observed = observe_file_cached(&path, "a.txt", metadata, false, &mut cache)
             .unwrap()
@@ -441,7 +472,7 @@ mod tests {
         let metadata = fs::symlink_metadata(&path).unwrap();
 
         let mut cache = ScanCache::default();
-        cache.record("a.txt", metadata.len(), metadata.modified().ok(), [7u8; 32]);
+        cache.record("a.txt", &metadata, [7u8; 32]);
 
         // mtime is current, so the poisoned cache entry must be ignored and
         // the file re-hashed.
@@ -449,6 +480,81 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(observed.content_hash, *blake3::hash(b"hello").as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_size_rewrite_with_restored_mtime_misses_cache() {
+        // Audit probe 1: rewrite in place at the same size, then restore
+        // the mtime (what tar / `rsync -t` do). The v1 size+mtime key
+        // served the stale hash; ctime must force a re-hash.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("data.txt");
+        let metadata = write_aged_file(&path, &"A".repeat(100));
+        let aged_mtime = metadata.modified().unwrap();
+
+        let mut cache = ScanCache::default();
+        let observed = observe_file_cached(&path, "data.txt", metadata, false, &mut cache)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.content_hash,
+            *blake3::hash(&[b'A'; 100]).as_bytes()
+        );
+
+        fs::write(&path, "B".repeat(100)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(aged_mtime)
+            .unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(cache.lookup("data.txt", &metadata), None);
+
+        let observed = observe_file_cached(&path, "data.txt", metadata, false, &mut cache)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.content_hash,
+            *blake3::hash(&[b'B'; 100]).as_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inode_replacement_with_restored_mtime_misses_cache() {
+        // Write-temp-then-rename with the mtime restored: same size and
+        // mtime, different inode and ctime.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("data.txt");
+        let metadata = write_aged_file(&path, &"A".repeat(100));
+        let aged_mtime = metadata.modified().unwrap();
+
+        let mut cache = ScanCache::default();
+        observe_file_cached(&path, "data.txt", metadata, false, &mut cache)
+            .unwrap()
+            .unwrap();
+
+        let staging = tmp.path().join(".staging");
+        fs::write(&staging, "B".repeat(100)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&staging)
+            .unwrap()
+            .set_modified(aged_mtime)
+            .unwrap();
+        fs::rename(&staging, &path).unwrap();
+
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(cache.lookup("data.txt", &metadata), None);
+        let observed = observe_file_cached(&path, "data.txt", metadata, false, &mut cache)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.content_hash,
+            *blake3::hash(&[b'B'; 100]).as_bytes()
+        );
     }
 
     #[test]
@@ -459,8 +565,8 @@ mod tests {
         let hash = [9u8; 32];
 
         let mut cache = ScanCache::default();
-        cache.record("a.txt", metadata.len(), metadata.modified().ok(), hash);
-        cache.record("gone.txt", 3, metadata.modified().ok(), [1u8; 32]);
+        cache.record("a.txt", &metadata, hash);
+        cache.record("gone.txt", &metadata, [1u8; 32]);
         cache.save(tmp.path());
 
         let mut loaded = ScanCache::load(tmp.path());
