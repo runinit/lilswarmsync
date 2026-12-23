@@ -177,24 +177,38 @@ pub(crate) fn scan_folder(root: &Path, cache: &mut ScanCache) -> io::Result<Scan
     let mut entries = BTreeMap::new();
     let mut unstable = BTreeSet::new();
     let ignore_patterns = load_ignore_patterns(root)?;
-    scan_dir(
-        root,
-        root,
-        &ignore_patterns,
-        &mut entries,
-        &mut unstable,
+    let mut walk = ScanWalk {
+        entries: &mut entries,
+        unstable: &mut unstable,
         cache,
-    )?;
+        skipped_non_utf8: 0,
+    };
+    scan_dir(root, root, &ignore_patterns, &mut walk)?;
+    warn_skipped_non_utf8(walk.skipped_non_utf8);
     Ok(ScanResult { entries, unstable })
+}
+
+/// Mutable state threaded through one directory walk.
+pub(crate) struct ScanWalk<'a> {
+    pub(crate) entries: &'a mut BTreeMap<String, Entry>,
+    pub(crate) unstable: &'a mut BTreeSet<String>,
+    pub(crate) cache: &'a mut ScanCache,
+    pub(crate) skipped_non_utf8: usize,
+}
+
+pub(crate) fn warn_skipped_non_utf8(skipped: usize) {
+    if skipped > 0 {
+        tracing::warn!(
+            "skipped {skipped} non-UTF-8 paths: lilswarmsync only syncs UTF-8 filenames"
+        );
+    }
 }
 
 pub(crate) fn scan_dir(
     root: &Path,
     dir: &Path,
     ignore_patterns: &[IgnorePattern],
-    entries: &mut BTreeMap<String, Entry>,
-    unstable: &mut BTreeSet<String>,
-    cache: &mut ScanCache,
+    walk: &mut ScanWalk,
 ) -> io::Result<()> {
     let mut children = Vec::new();
     for child in fs::read_dir(dir)? {
@@ -204,19 +218,14 @@ pub(crate) fn scan_dir(
     children.sort();
 
     for path in children {
-        let relative = relative_path(root, &path)?;
+        let Some(relative) = relative_path(root, &path)? else {
+            walk.skipped_non_utf8 += 1;
+            continue;
+        };
         if should_ignore(&relative, ignore_patterns) {
             continue;
         }
-        let result = scan_child(
-            root,
-            &path,
-            relative.clone(),
-            ignore_patterns,
-            entries,
-            unstable,
-            cache,
-        );
+        let result = scan_child(root, &path, relative.clone(), ignore_patterns, walk);
         match result {
             Ok(()) => {}
             // The path vanished between listing and reading it (editor temp
@@ -225,7 +234,7 @@ pub(crate) fn scan_dir(
             // the filesystem event that follows settles it.
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 tracing::debug!("path vanished during scan; skipping {relative}");
-                unstable.insert(relative);
+                walk.unstable.insert(relative);
             }
             Err(err) => return Err(err),
         }
@@ -239,14 +248,12 @@ fn scan_child(
     path: &Path,
     relative: String,
     ignore_patterns: &[IgnorePattern],
-    entries: &mut BTreeMap<String, Entry>,
-    unstable: &mut BTreeSet<String>,
-    cache: &mut ScanCache,
+    walk: &mut ScanWalk,
 ) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         if let Some(target) = read_supported_symlink(path)? {
-            entries.insert(
+            walk.entries.insert(
                 relative.clone(),
                 Entry {
                     path: relative,
@@ -265,7 +272,7 @@ fn scan_child(
 
     let file_mode = mode(&metadata);
     if metadata.is_dir() {
-        entries.insert(
+        walk.entries.insert(
             relative.clone(),
             Entry {
                 path: relative,
@@ -278,14 +285,15 @@ fn scan_child(
                 version: placeholder_version(),
             },
         );
-        scan_dir(root, path, ignore_patterns, entries, unstable, cache)?;
+        scan_dir(root, path, ignore_patterns, walk)?;
     } else if metadata.is_file() {
-        let Some(observed) = observe_file_cached(path, &relative, metadata, false, cache)? else {
+        let Some(observed) = observe_file_cached(path, &relative, metadata, false, walk.cache)?
+        else {
             tracing::debug!("file still changing; skipping {relative}");
-            unstable.insert(relative);
+            walk.unstable.insert(relative);
             return Ok(());
         };
-        entries.insert(
+        walk.entries.insert(
             relative.clone(),
             Entry {
                 path: relative,
@@ -393,15 +401,23 @@ pub(crate) fn mode(_metadata: &fs::Metadata) -> Option<u32> {
     None
 }
 
-pub(crate) fn relative_path(root: &Path, path: &Path) -> io::Result<String> {
+/// The `/`-joined relative path, or `None` when any component is not
+/// valid UTF-8. Paths are `String` across the index, tree and wire
+/// protocol, so a non-UTF-8 name cannot be represented; it must be
+/// skipped, never lossy-mangled (two distinct names could mangle to
+/// the same string and collide).
+pub(crate) fn relative_path(root: &Path, path: &Path) -> io::Result<Option<String>> {
     let relative = path
         .strip_prefix(root)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    Ok(relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/"))
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let Some(part) = component.as_os_str().to_str() else {
+            return Ok(None);
+        };
+        parts.push(part);
+    }
+    Ok(Some(parts.join("/")))
 }
 
 pub(crate) fn normalize_event_path(path: &Path) -> Option<PathBuf> {
@@ -555,6 +571,25 @@ mod tests {
             observed.content_hash,
             *blake3::hash(&[b'B'; 100]).as_bytes()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_filenames_are_skipped_not_mangled() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_aged_file(&tmp.path().join("good.txt"), "good");
+        let bad_name = OsStr::from_bytes(b"bad-\xff.txt");
+        write_aged_file(&tmp.path().join(bad_name), "bad");
+
+        let mut cache = ScanCache::default();
+        let result = scan_folder(tmp.path(), &mut cache).unwrap();
+        assert!(result.entries.contains_key("good.txt"));
+        // No lossy stand-in ("bad-\u{fffd}.txt") was indexed.
+        assert_eq!(result.entries.len(), 1);
+        assert!(result.entries.keys().all(|k| !k.contains('\u{fffd}')));
     }
 
     #[test]

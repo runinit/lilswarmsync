@@ -1012,9 +1012,14 @@ impl ScanJob {
 
         let ignore_patterns = load_ignore_patterns(&self.root)?;
         let mut observed = Vec::new();
+        let mut skipped_non_utf8 = 0_usize;
         for abs_path in canonical_paths {
             let relative = match relative_path(&self.root, &abs_path) {
-                Ok(r) if !r.is_empty() => r,
+                Ok(Some(r)) if !r.is_empty() => r,
+                Ok(None) => {
+                    skipped_non_utf8 += 1;
+                    continue;
+                }
                 _ => continue,
             };
             let observation = if should_ignore(&relative, &ignore_patterns) {
@@ -1024,6 +1029,7 @@ impl ScanJob {
             };
             observed.push((relative, observation));
         }
+        crate::scan::warn_skipped_non_utf8(skipped_non_utf8);
         self.cache.save(&self.root.join(STATE_DIR));
         Ok(ScanObservation::Paths(observed))
     }
@@ -1100,14 +1106,14 @@ impl ScanJob {
             let root = self.root.clone();
             let cache = &mut self.cache;
             return missing_if_vanished((|| {
-                scan_dir(
-                    &root,
-                    abs_path,
-                    ignore_patterns,
-                    &mut children,
-                    &mut unstable,
+                let mut walk = crate::scan::ScanWalk {
+                    entries: &mut children,
+                    unstable: &mut unstable,
                     cache,
-                )?;
+                    skipped_non_utf8: 0,
+                };
+                scan_dir(&root, abs_path, ignore_patterns, &mut walk)?;
+                crate::scan::warn_skipped_non_utf8(walk.skipped_non_utf8);
                 Ok(PathObservation::Dir { entry, children })
             })());
         }
