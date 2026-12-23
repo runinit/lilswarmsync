@@ -386,6 +386,14 @@ impl FolderState {
             update_tree_snapshot(&mut self.live_tree, &self.entries, &changed_paths, |e| {
                 e.kind != EntryKind::Tombstone
             });
+            // The installs, deletes and renames above must reach disk
+            // before the index records them; otherwise a crash can roll
+            // the disk back while the index keeps the new version, and
+            // the restart rescan would mint that stale content as a
+            // newer local version that then wins everywhere.
+            for dir in dirty_dirs(&self.root, &changed_paths) {
+                sync_dir(&dir);
+            }
             self.save_lamport();
             self.save_entries();
         }
@@ -1215,14 +1223,45 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Best-effort fsync of `path`'s directory so a completed rename survives a
 /// crash. Not all platforms allow opening a directory for syncing.
 fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+}
+
+/// Best-effort fsync of a directory itself, so creates, renames and
+/// deletions inside it survive a crash.
+fn sync_dir(dir: &Path) {
     #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
+    if let Ok(dir) = fs::File::open(dir) {
         let _ = dir.sync_all();
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = dir;
+}
+
+/// Every directory under `root` whose contents a batch touching
+/// `changed_paths` may have altered: each changed path's parent and all
+/// ancestors up to `root` (installs and deletes dirty the parent, created
+/// or removed subdirectories dirty theirs, and a conflict rename stays in
+/// the same directory as its path). Fsyncing this set before the index is
+/// saved means a crash cannot leave the index recording a version the
+/// disk has rolled back.
+fn dirty_dirs(root: &Path, changed_paths: &[String]) -> std::collections::BTreeSet<PathBuf> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for path in changed_paths {
+        let mut dir = root.to_path_buf();
+        dirs.insert(dir.clone());
+        let mut components: Vec<&str> = path.split('/').collect();
+        components.pop();
+        for component in components {
+            if component.is_empty() {
+                continue;
+            }
+            dir.push(component);
+            dirs.insert(dir.clone());
+        }
+    }
+    dirs
 }
 
 fn load_saved_entries(state_dir: &Path) -> io::Result<BTreeMap<String, Entry>> {
@@ -2870,6 +2909,27 @@ mod tests {
             state.lamport
         );
         assert!(state.rescan().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dirty_dirs_covers_each_parent_once() {
+        let root = Path::new("/data");
+        let changed = vec![
+            "a/b/one.txt".to_string(),
+            "a/b/two.txt".to_string(),
+            "a/other.txt".to_string(),
+            "top.txt".to_string(),
+        ];
+        let dirs: Vec<PathBuf> = dirty_dirs(root, &changed).into_iter().collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/data"),
+                PathBuf::from("/data/a"),
+                PathBuf::from("/data/a/b"),
+            ]
+        );
+        assert!(dirty_dirs(root, &[]).is_empty());
     }
 
     #[test]
