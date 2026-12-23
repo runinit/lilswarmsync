@@ -868,7 +868,7 @@ mod tests {
             let group = Arc::new(RwLock::new(
                 crate::group::GroupState::load_or_init(state_dir.join("peers.json"), id).unwrap(),
             ));
-            let (events, _) = tokio::sync::mpsc::unbounded_channel();
+            let (events, _) = tokio::sync::mpsc::channel(16);
             let (port, server) = crate::rpc::spawn_server(
                 Arc::clone(&identity),
                 Arc::clone(&state),

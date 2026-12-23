@@ -816,12 +816,22 @@ async fn request_object_header_timed(
     .await
 }
 
+/// Queue an event for the daemon loop without ever blocking. The
+/// channel is bounded: on overflow the event is dropped, which is
+/// safe because announcements repeat on the heartbeat and peer lists
+/// are re-published periodically.
+pub fn emit_event(events: &mpsc::Sender<RpcEvent>, event: RpcEvent) {
+    if let Err(err) = events.try_send(event) {
+        tracing::debug!("rpc event dropped: {err}");
+    }
+}
+
 pub async fn spawn_server(
     identity: Arc<Identity>,
     state: Arc<RwLock<FolderState>>,
     group: Arc<RwLock<GroupState>>,
     invites_path: PathBuf,
-    events: mpsc::UnboundedSender<RpcEvent>,
+    events: mpsc::Sender<RpcEvent>,
     port: u16,
     group_key: Option<Arc<GroupKey>>,
 ) -> io::Result<(u16, tokio::task::JoinHandle<()>)> {
@@ -893,7 +903,7 @@ async fn handle_connection(
     state: Arc<RwLock<FolderState>>,
     group: Arc<RwLock<GroupState>>,
     invites_path: PathBuf,
-    events: mpsc::UnboundedSender<RpcEvent>,
+    events: mpsc::Sender<RpcEvent>,
     group_key: Option<Arc<GroupKey>>,
 ) -> io::Result<()> {
     let mut conn = NoiseConnection::accept(stream, &identity).await?;
@@ -1242,7 +1252,7 @@ async fn handle_request(
     state: &Arc<RwLock<FolderState>>,
     group: &Arc<RwLock<GroupState>>,
     invites_path: &Path,
-    events: &mpsc::UnboundedSender<RpcEvent>,
+    events: &mpsc::Sender<RpcEvent>,
     (local_id, group_key): (NodeId, Option<&GroupKey>),
 ) -> ResponseMessage {
     match request {
@@ -1277,7 +1287,7 @@ async fn handle_request(
             match group.add_active_peer(peer) {
                 Ok(added) => {
                     if added {
-                        let _ = events.send(RpcEvent::PeerJoined { peer });
+                        emit_event(events, RpcEvent::PeerJoined { peer });
                     }
                     ResponseMessage::KeyJoinAccepted {
                         request_id,
@@ -1313,7 +1323,7 @@ async fn handle_request(
                     let mut group = group.write().await;
                     match group.add_active_peer(peer) {
                         Ok(_) => {
-                            let _ = events.send(RpcEvent::PeerJoined { peer });
+                            emit_event(events, RpcEvent::PeerJoined { peer });
                             ResponseMessage::JoinAccepted {
                                 request_id,
                                 members: group.members(),
@@ -1401,11 +1411,14 @@ async fn handle_request(
             if let Err(e) = check_member(group, peer, request_id).await {
                 return e;
             }
-            let _ = events.send(RpcEvent::Announcement {
-                peer,
-                message,
-                source_ip,
-            });
+            emit_event(
+                events,
+                RpcEvent::Announcement {
+                    peer,
+                    message,
+                    source_ip,
+                },
+            );
             ResponseMessage::Ok { request_id }
         }
         RequestMessage::GetObject { .. }

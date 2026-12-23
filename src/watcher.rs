@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
 
 const IGNORED_DIR_NAMES: &[&str] = &[".lil"];
 
@@ -18,7 +18,7 @@ pub fn spawn(
     root: PathBuf,
     debounce_ms: u64,
     poll: bool,
-    tx: UnboundedSender<Vec<PathBuf>>,
+    tx: Sender<Vec<PathBuf>>,
 ) -> io::Result<thread::JoinHandle<()>> {
     if poll {
         Ok(thread::spawn(move || run_polling(debounce_ms, tx)))
@@ -30,7 +30,7 @@ pub fn spawn(
 fn spawn_watcher(
     root: PathBuf,
     debounce_ms: u64,
-    tx: UnboundedSender<Vec<PathBuf>>,
+    tx: Sender<Vec<PathBuf>>,
 ) -> io::Result<thread::JoinHandle<()>> {
     let (watch_tx, watch_rx) = mpsc::channel();
     let mut watcher = RecommendedWatcher::new(
@@ -47,6 +47,7 @@ fn spawn_watcher(
 
     let debounce = Duration::from_millis(debounce_ms.max(20));
     Ok(thread::spawn(move || {
+        let rescan_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _watcher = watcher;
         while let Ok(result) = watch_rx.recv() {
             let mut batch = Batch::default();
@@ -54,7 +55,7 @@ fn spawn_watcher(
             drain_debounce_window(&watch_rx, debounce, &mut batch);
             // An empty path list asks the daemon for a full rescan.
             if batch.needs_rescan {
-                let _ = tx.send(Vec::new());
+                send_batch(&tx, &rescan_pending, Vec::new());
                 continue;
             }
             let mut paths = batch.paths;
@@ -62,7 +63,7 @@ fn spawn_watcher(
             paths.sort();
             paths.dedup();
             if !paths.is_empty() {
-                let _ = tx.send(paths);
+                send_batch(&tx, &rescan_pending, paths);
             }
         }
     }))
@@ -138,12 +139,41 @@ fn is_ignored_event_path(path: &std::path::Path) -> bool {
     })
 }
 
-fn run_polling(interval_ms: u64, tx: UnboundedSender<Vec<PathBuf>>) {
+fn run_polling(interval_ms: u64, tx: Sender<Vec<PathBuf>>) {
     let interval = Duration::from_millis(interval_ms.max(50));
     loop {
         thread::sleep(interval);
-        if tx.send(Vec::new()).is_err() {
-            return;
+        // Poll ticks are full rescans and repeat every interval, so a
+        // full queue (daemon still scanning) just skips this tick.
+        match tx.try_send(Vec::new()) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Closed(_)) => return,
+        }
+    }
+}
+
+/// Send one batch without blocking the watcher thread. If the bounded
+/// queue is full, the batch's individual paths are dropped but a full
+/// rescan is queued behind everything else (from a helper thread, at
+/// most one at a time), so nothing is lost: the rescan observes every
+/// dropped path.
+fn send_batch(
+    tx: &Sender<Vec<PathBuf>>,
+    rescan_pending: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    batch: Vec<PathBuf>,
+) {
+    use std::sync::atomic::Ordering;
+    match tx.try_send(batch) {
+        Ok(()) | Err(TrySendError::Closed(_)) => {}
+        Err(TrySendError::Full(_)) => {
+            if !rescan_pending.swap(true, Ordering::SeqCst) {
+                let tx = tx.clone();
+                let rescan_pending = std::sync::Arc::clone(rescan_pending);
+                thread::spawn(move || {
+                    let _ = tx.blocking_send(Vec::new());
+                    rescan_pending.store(false, Ordering::SeqCst);
+                });
+            }
         }
     }
 }
@@ -180,6 +210,26 @@ mod tests {
         let mut batch = Batch::default();
         batch.add(Err(notify::Error::generic("queue overflow")));
         assert!(batch.needs_rescan);
+    }
+
+    #[tokio::test]
+    async fn full_queue_collapses_to_a_full_rescan() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<PathBuf>>(1);
+        let pending = Arc::new(AtomicBool::new(false));
+
+        send_batch(&tx, &pending, vec![PathBuf::from("/a")]);
+        // Queue is now full: this batch is dropped, but a rescan
+        // (empty vec) must be queued behind the first batch.
+        send_batch(&tx, &pending, vec![PathBuf::from("/b")]);
+        send_batch(&tx, &pending, vec![PathBuf::from("/c")]);
+
+        assert_eq!(rx.recv().await.unwrap(), vec![PathBuf::from("/a")]);
+        let rescan = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("rescan batch arrives")
+            .expect("channel open");
+        assert!(rescan.is_empty(), "overflow collapses to a full rescan");
     }
 
     #[test]

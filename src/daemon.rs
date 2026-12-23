@@ -324,8 +324,11 @@ pub async fn run_sync(
     let reconcile_gate = Arc::new(Mutex::new(()));
     let status_state = Arc::new(StatusState::default());
 
-    let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
-    let (rpc_event_tx, mut rpc_event_rx) = mpsc::unbounded_channel();
+    // Bounded queues: overload collapses into a full rescan (fs) or a
+    // dropped announcement the heartbeat repeats (rpc), instead of
+    // unbounded memory growth behind a slow reconcile.
+    let (fs_tx, mut fs_rx) = mpsc::channel::<Vec<PathBuf>>(64);
+    let (rpc_event_tx, mut rpc_event_rx) = mpsc::channel(256);
     let watch_root = state.read().await.root().to_path_buf();
     let _watcher = watcher::spawn(watch_root, interval_ms, poll, fs_tx)?;
 
@@ -622,7 +625,7 @@ async fn key_join_loop(
     group: Arc<RwLock<GroupState>>,
     address_book: AddressBook,
     state_dir: PathBuf,
-    events: mpsc::UnboundedSender<rpc::RpcEvent>,
+    events: mpsc::Sender<rpc::RpcEvent>,
 ) {
     let mut own_addrs = std::collections::HashSet::new();
     let mut warnings = SeedWarnings::default();
@@ -688,7 +691,7 @@ async fn key_join_loop(
                         match merged {
                             Ok(true) => {
                                 tracing::info!("joined group via seed {seed} ({addr}) peer={peer}");
-                                let _ = events.send(rpc::RpcEvent::PeerJoined { peer });
+                                rpc::emit_event(&events, rpc::RpcEvent::PeerJoined { peer });
                             }
                             Ok(false) => {}
                             Err(err) => {
