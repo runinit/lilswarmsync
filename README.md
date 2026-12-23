@@ -331,18 +331,37 @@ being tracked locally; they are **not** deleted on remote peers.
 - **Conflicts**: concurrent edits are resolved by version (Lamport clock,
   then node ID); the newer one wins on every node. Before a remote version
   replaces a local file, `lilswarmsync` checks the file on disk: if it holds
-  changes not yet synced (or is not tracked at all), it is renamed to
+  changes not yet indexed (or is not tracked at all), it is renamed to
   `<name>.conflict-<YYYYMMDD-HHMMSS>.<ext>` and that copy is synced as a new
-  file. A remote deletion never removes unsynced local edits, ignored files,
-  or untracked files; a locally edited file survives a remote delete and is
-  re-synced as a new version.
+  file. If both edits were already indexed when they met, there is no
+  conflict copy: the losing version is overwritten (last writer wins).
+  Never run the same app writable on two nodes at once. A remote deletion
+  never removes unindexed local edits, ignored files, or untracked files;
+  an unindexed local edit survives a remote delete and is re-synced as a
+  new version, while an already-indexed edit loses to a newer delete.
 - Tombstones (records of deleted files) are persisted across restarts and
   garbage-collected after all active peers report the same state root. Nodes
   publish GC watermarks so stale tombstones are not accepted again later.
 - Some OS metadata files are always ignored: `.DS_Store`, `Thumbs.db`,
   `Desktop.ini`, `._*`, `.Spotlight-V100`, `$RECYCLE.BIN`, `lost+found`.
-- Empty directories are not tracked. If the last file in a directory is
-  deleted, the empty directory is removed on peers.
+- Empty directories are tracked and synced like other entries.
+
+## Limits
+
+- A single directory can hold only as many entries as fit in one 16 MiB
+  protocol message (roughly 50k–100k files, depending on name length);
+  past that, that directory fails to sync until entry pagination lands.
+- Filenames must be valid UTF-8. Non-UTF-8 names are skipped with a
+  warning, never renamed or mangled.
+- Symlinks with absolute targets or targets containing `..` are not
+  synced, and no path containing a `.lil` component is synced. FIFOs,
+  sockets and device files are skipped.
+- Hardlinks are stored as independent copies; the link relationship is
+  not preserved.
+- Changing only a file's mtime (`touch`) does not create a new version
+  and does not sync.
+- Ownership syncs as numeric uid/gid and is only applied by daemons
+  running as root; all nodes must agree on what those numbers mean.
 
 ## Running as a systemd Service
 
