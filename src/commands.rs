@@ -156,11 +156,11 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
     match (daemon, &live) {
         (None, _) => println!("daemon    stopped"),
         (Some((pid, recorded)), live) => {
-            // A daemon known only from its status snapshot, or one whose
-            // process identity cannot be checked, is labelled unverified
-            // rather than plainly "running": the pid may belong to a
-            // different PID namespace (the container/host case).
-            let verified = recorded && process_is_lilswarmsync(pid) == Some(true);
+            // "running" only when the pid is provably lilswarmsync.
+            // When identity cannot be checked (e.g. host-side status
+            // reading a container's snapshot, whose pid belongs to
+            // another namespace), say unverified instead of guessing.
+            let verified = process_is_lilswarmsync(pid) == Some(true);
             let mut line = if verified {
                 format!("daemon    running   pid {pid}")
             } else {
