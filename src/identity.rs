@@ -52,7 +52,7 @@ impl FromStr for NodeId {
             ));
         }
         let mut bytes = [0_u8; 32];
-        for (i, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (i, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let s = std::str::from_utf8(chunk)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
             bytes[i] = u8::from_str_radix(s, 16)

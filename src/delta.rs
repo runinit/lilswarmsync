@@ -141,8 +141,9 @@ pub fn decode_records(bytes: &[u8]) -> io::Result<Vec<ChunkRef>> {
             "chunk list length is not a whole number of records",
         ));
     }
-    Ok(bytes
-        .chunks_exact(CHUNK_RECORD_BYTES)
+    let (records, _) = bytes.as_chunks::<CHUNK_RECORD_BYTES>();
+    Ok(records
+        .iter()
         .map(|rec| ChunkRef {
             len: u32::from_be_bytes(rec[..4].try_into().expect("4 bytes")),
             hash: rec[4..].try_into().expect("32 bytes"),
