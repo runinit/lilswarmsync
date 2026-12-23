@@ -62,6 +62,69 @@ impl SyncActivity {
     }
 }
 
+/// One peer's latest advertised roots awaiting (or undergoing) a
+/// reconcile.
+#[derive(Clone)]
+pub struct ProbeRequest {
+    state_root: [u8; 32],
+    live_root: [u8; 32],
+    lamport: u64,
+    hint: Option<TreeHint>,
+    use_advertised_root: bool,
+}
+
+/// Coalesces reconcile requests per peer. Announcements arrive far
+/// faster than reconciles complete during a write burst; instead of
+/// queueing one task per announcement behind the reconcile gate (each
+/// then reconciling a stale root), only the latest advertised root per
+/// peer is kept. At most one runner per peer exists at a time; when it
+/// finishes, it loops once more if a newer root arrived meanwhile.
+#[derive(Default)]
+pub struct ProbeCoalescer {
+    peers: std::sync::Mutex<std::collections::HashMap<NodeId, ProbeSlot>>,
+}
+
+#[derive(Default)]
+struct ProbeSlot {
+    running: bool,
+    latest: Option<ProbeRequest>,
+}
+
+impl ProbeCoalescer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<NodeId, ProbeSlot>> {
+        self.peers.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Record `request` as `peer`'s latest. Returns true when the
+    /// caller must spawn the runner (none is active for this peer).
+    fn offer(&self, peer: NodeId, request: ProbeRequest) -> bool {
+        let mut peers = self.lock();
+        let slot = peers.entry(peer).or_default();
+        slot.latest = Some(request);
+        if slot.running {
+            false
+        } else {
+            slot.running = true;
+            true
+        }
+    }
+
+    /// Take the pending request for `peer`. When none is pending, the
+    /// runner is done: the slot is cleared so the next offer spawns a
+    /// fresh runner.
+    fn take_next(&self, peer: NodeId) -> Option<ProbeRequest> {
+        let mut peers = self.lock();
+        let slot = peers.get_mut(&peer)?;
+        match slot.latest.take() {
+            Some(request) => Some(request),
+            None => {
+                peers.remove(&peer);
+                None
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonShared {
     pub state: Arc<RwLock<FolderState>>,
@@ -77,6 +140,8 @@ pub struct DaemonShared {
     pub state_dir: PathBuf,
     /// Peers that have received this daemon's state since it started.
     pub greeted_peers: Arc<std::sync::Mutex<std::collections::HashSet<NodeId>>>,
+    /// Per-peer coalescing of reconcile requests (C2).
+    pub probe_coalescer: Arc<ProbeCoalescer>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -314,6 +379,7 @@ pub async fn run_sync(
         address_book: Arc::clone(&address_book),
         state_dir: state_dir.clone(),
         greeted_peers: Arc::default(),
+        probe_coalescer: Arc::default(),
     };
 
     {
@@ -1209,31 +1275,76 @@ pub async fn maybe_gc_tombstones(
 }
 
 fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared: DaemonShared) {
-    let (origin, remote_state_root, remote_live_root, remote_lamport, hint, use_advertised_root) =
-        match message {
-            GossipMessage::SyncState {
-                origin,
+    let (origin, request) = match message {
+        GossipMessage::SyncState {
+            origin,
+            state_root,
+            live_root,
+            lamport,
+            ..
+        } => (
+            origin,
+            ProbeRequest {
                 state_root,
                 live_root,
                 lamport,
-                ..
-            } => (origin, state_root, live_root, lamport, None, false),
-            GossipMessage::FilesystemChanged {
-                origin,
+                hint: None,
+                use_advertised_root: false,
+            },
+        ),
+        GossipMessage::FilesystemChanged {
+            origin,
+            state_root,
+            live_root,
+            lamport,
+            hint,
+            ..
+        } => (
+            origin,
+            ProbeRequest {
                 state_root,
                 live_root,
                 lamport,
                 hint,
-                ..
-            } => (origin, state_root, live_root, lamport, hint, true),
-            GossipMessage::Peers { .. } | GossipMessage::Endpoints { .. } => return,
-        };
+                use_advertised_root: true,
+            },
+        ),
+        GossipMessage::Peers { .. } | GossipMessage::Endpoints { .. } => return,
+    };
     let Ok(peer) = origin.parse::<NodeId>() else {
         tracing::warn!("cannot RPC probe peer with invalid origin {origin}");
         return;
     };
 
+    if !shared.probe_coalescer.offer(peer, request) {
+        // A runner for this peer is already active; it will pick up the
+        // roots just recorded instead of (or right after) its current
+        // ones. Nothing queues behind the gate.
+        tracing::debug!("coalesced reconcile request for peer {peer}");
+        return;
+    }
+
     tokio::spawn(async move {
+        while let Some(request) = shared.probe_coalescer.take_next(peer) {
+            run_probe(&rpc_client, &shared, peer, request).await;
+        }
+    });
+}
+
+async fn run_probe(
+    rpc_client: &RpcClient,
+    shared: &DaemonShared,
+    peer: NodeId,
+    request: ProbeRequest,
+) {
+    let ProbeRequest {
+        state_root: remote_state_root,
+        live_root: remote_live_root,
+        lamport: remote_lamport,
+        hint,
+        use_advertised_root,
+    } = request;
+    {
         let _reconcile = shared.reconcile_gate.lock().await;
         let local = {
             let state = shared.state.read().await;
@@ -1246,7 +1357,7 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
             } else if use_advertised_root {
                 shared.status.begin_sync(peer);
                 match sync::reconcile_with_advertised_root(
-                    rpc_client,
+                    rpc_client.clone(),
                     Arc::clone(&shared.state),
                     peer,
                     sync::RemoteRoot {
@@ -1265,7 +1376,7 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
             } else {
                 shared.status.begin_sync(peer);
                 match sync::reconcile_with_peer(
-                    rpc_client,
+                    rpc_client.clone(),
                     Arc::clone(&shared.state),
                     shared.downloads.clone(),
                     peer,
@@ -1327,7 +1438,7 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
             &shared.local_origin,
         )
         .await;
-    });
+    }
 }
 
 #[cfg(test)]
@@ -1335,6 +1446,40 @@ mod tests {
     use super::*;
     use crate::state::FolderState;
     use std::fs;
+
+    #[test]
+    fn probe_coalescer_keeps_only_the_latest_root_per_peer() {
+        fn req(lamport: u64) -> ProbeRequest {
+            ProbeRequest {
+                state_root: [lamport as u8; 32],
+                live_root: [0; 32],
+                lamport,
+                hint: None,
+                use_advertised_root: false,
+            }
+        }
+        let coalescer = ProbeCoalescer::default();
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+
+        // First offer spawns a runner; further offers only update it.
+        assert!(coalescer.offer(a, req(1)));
+        assert!(!coalescer.offer(a, req(2)));
+        assert!(!coalescer.offer(a, req(3)));
+        // Peers are independent.
+        assert!(coalescer.offer(b, req(7)));
+
+        // The runner sees only the latest root, not 1 and 2.
+        assert_eq!(coalescer.take_next(a).unwrap().lamport, 3);
+        // A root offered while running is taken next...
+        assert!(!coalescer.offer(a, req(4)));
+        assert_eq!(coalescer.take_next(a).unwrap().lamport, 4);
+        // ...and once drained, the slot clears: the next offer spawns.
+        assert!(coalescer.take_next(a).is_none());
+        assert!(coalescer.offer(a, req(5)));
+        assert_eq!(coalescer.take_next(a).unwrap().lamport, 5);
+        assert_eq!(coalescer.take_next(b).unwrap().lamport, 7);
+    }
 
     #[test]
     fn seed_warnings_repeat_only_after_the_interval_or_a_success() {
