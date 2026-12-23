@@ -304,6 +304,35 @@ characters and capped at 64 characters.
 Older files may contain a `topic_id` field from the previous transport. It is
 ignored and omitted on the next save.
 
+### Index persistence: whole-map rewrite (and when to replace it)
+
+`entries.bin` is rewritten in full (serialize, fsync, rename, directory
+fsync) on every applying batch. That was measured before considering
+anything fancier (`scripts/bench-scale.sh`, release build, localhost,
+100k small files + 256 MiB file): the index is 19 MiB, a warm rescan
+takes ~940 ms and a rescan applying one change ~960 ms, so the rewrite
+is inside noise next to the directory walk. The dominant cost at this
+scale is two-node initial sync of many small files (~76 s, per-file
+round trips), not persistence.
+
+Decision: keep the whole-map snapshot while target volumes stay
+around 100k entries. Revisit when a benchmark at the new target scale
+shows the per-batch save (index bytes ÷ sustained write+fsync rate)
+exceeding the sync round trips it accompanies — roughly at 1M entries
+(~200 MiB rewritten per batch). The replacement options, in order of
+preference:
+
+1. Append-only journal of changed entries per batch with periodic
+   snapshot compaction (snapshot stays `write_atomic`; recovery =
+   snapshot + journal replay; needs a journal-will-not-grow-forever
+   compaction trigger and a torn-append story).
+2. Sharded snapshot files by top-level directory (parallel writes,
+   but partial-save atomicity across shards needs care).
+
+Either lands as a new index magic with migration from `LILIDX2`,
+following the existing pattern, and is a natural point to also drop
+the unmaintained bincode 1.x.
+
 ## Risks
 
 ### Direct-Reachability Availability
