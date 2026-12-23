@@ -23,6 +23,18 @@ use tokio::sync::{RwLock, Semaphore, mpsc};
 use tokio::time::{Duration, Instant, timeout};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Total budget for one `connect` across all of a peer's endpoints, and
+/// the per-endpoint share of it. Previously each of up to 8 endpoints
+/// got `CONNECT_TIMEOUT`, so one unreachable peer could hold the
+/// reconcile gate (and with it, local announcements) for minutes.
+const CONNECT_BUDGET: Duration = Duration::from_secs(30);
+const CONNECT_PER_ENDPOINT: Duration = Duration::from_secs(10);
+
+/// Time left for the next connect attempt: the per-attempt cap or the
+/// remaining budget, whichever is smaller; `None` once spent.
+fn attempt_budget(deadline: Instant, now: Instant, per_attempt: Duration) -> Option<Duration> {
+    (deadline > now).then(|| per_attempt.min(deadline - now))
+}
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -560,10 +572,19 @@ impl RpcClient {
 
     async fn connect(&self, peer: NodeId) -> io::Result<NoiseConnection> {
         let endpoints = self.wait_for_endpoints(peer).await?;
+        let deadline = Instant::now() + CONNECT_BUDGET;
         let mut last_err = io::Error::other(format!("no endpoints known for peer {peer}"));
         for endpoint in &endpoints {
+            let Some(budget) = attempt_budget(deadline, Instant::now(), CONNECT_PER_ENDPOINT)
+            else {
+                last_err = io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connect budget spent for peer {peer}"),
+                );
+                break;
+            };
             let conn = rpc_timeout(
-                CONNECT_TIMEOUT,
+                budget,
                 "connect",
                 peer,
                 NoiseConnection::connect(endpoint, &self.identity),
@@ -1356,6 +1377,33 @@ mod tests {
             "overlapping"
         );
         assert!(validate_ranges(&[(u64::MAX, 2)], 100).is_err(), "overflow");
+    }
+
+    #[test]
+    fn attempt_budget_caps_at_per_attempt_and_at_deadline() {
+        let per = Duration::from_secs(10);
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(30);
+        // Plenty of budget: the per-attempt cap applies.
+        assert_eq!(attempt_budget(deadline, now, per), Some(per));
+        // Little budget left: the remainder applies.
+        assert_eq!(
+            attempt_budget(now + Duration::from_secs(3), now, per),
+            Some(Duration::from_secs(3))
+        );
+        // Spent (or exactly at) the deadline: no further attempts.
+        assert_eq!(attempt_budget(now, now, per), None);
+        assert_eq!(attempt_budget(now, now + Duration::from_secs(1), per), None);
+        // Eight worst-case attempts fit the advertised total: the sum of
+        // sequential attempt budgets never exceeds CONNECT_BUDGET.
+        let mut spent = Duration::ZERO;
+        let mut at = now;
+        let dl = now + CONNECT_BUDGET;
+        while let Some(b) = attempt_budget(dl, at, CONNECT_PER_ENDPOINT) {
+            spent += b;
+            at += b;
+        }
+        assert_eq!(spent, CONNECT_BUDGET);
     }
 
     #[tokio::test]
