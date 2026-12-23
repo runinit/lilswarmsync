@@ -142,6 +142,16 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if result.is_err() {
         drop(file);
         let _ = fs::remove_file(path);
+        return result;
+    }
+    // Fsync the directory too: without it a power loss right after first
+    // boot can roll back the key file's creation, and the next boot
+    // would silently mint a second identity for this folder.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
     }
     result
 }
