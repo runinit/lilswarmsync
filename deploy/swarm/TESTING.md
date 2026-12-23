@@ -81,6 +81,12 @@ lilswarmsync status /data                   # every peer "synced", same root
 (The shell function runs the CLI inside the local task; use it for every
 command below.)
 
+Note: on a **pre-filled** volume the daemon answers nothing — no `ping`,
+no peers — until its first full scan of `/data` finishes hashing. The
+healthcheck allows 15 minutes for this (`--start-period=15m` in the
+Dockerfile); raise it if your volume is large and slow, or the task will
+be restarted in a loop before the scan ever completes.
+
 Logs: `docker service logs -f lilswarmsync_lilswarmsync`. Expect
 `joined group via seed` and no `WARN` lines. A `seed ... did not resolve`
 warning means the stack name and `LILSWARMSYNC_SEEDS` don't match;
