@@ -692,18 +692,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".lil");
         fs::create_dir(&state_dir).unwrap();
-        let mut sleeper = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        fs::write(state_dir.join(PID_FILE), sleeper.id().to_string()).unwrap();
+        // The parent (cargo) is a live process that is not lilswarmsync.
+        // (Spawning a child here would inherit this process's fds and
+        // hold other tests' flock fds open.)
+        let ppid = unsafe { libc::getppid() };
+        assert!(ppid > 1);
+        assert_eq!(process_is_lilswarmsync(ppid), Some(false));
+        fs::write(state_dir.join(PID_FILE), ppid.to_string()).unwrap();
 
         let err = stop_cmd(&state_dir).unwrap_err();
         assert!(err.to_string().contains("not lilswarmsync"), "{err}");
-        // The unrelated process is still alive and had to be killed by us.
-        assert!(sleeper.try_wait().unwrap().is_none());
-        sleeper.kill().unwrap();
-        sleeper.wait().unwrap();
     }
 
     #[test]

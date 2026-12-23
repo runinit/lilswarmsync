@@ -8,10 +8,10 @@ FROM debian:bookworm-slim
 COPY --from=build /src/target/release/lilswarmsync /usr/local/bin/lilswarmsync
 # Runs as root on purpose: only root can apply synced file ownership.
 VOLUME ["/data"]
-# Until C4 lands, the control socket appears only after the first full
-# scan of /data, so first boot on a pre-filled volume is deaf while it
-# hashes. Raise --start-period further if a cold scan outlasts 15m.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15m --retries=3 \
+# The daemon answers ping as soon as it has loaded its index; the
+# first full scan of /data then runs in the background. The start
+# period only needs to cover process start and index load.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD ["lilswarmsync", "ping", "/data"]
 ENTRYPOINT ["lilswarmsync"]
 CMD ["watch", "/data", "--port", "7420"]

@@ -307,11 +307,13 @@ pub async fn run_sync(
     let group = Arc::new(RwLock::new(GroupState::load_or_init(peers_path, local_id)?));
     let bootstrap = group.read().await.active_peers();
     let state = {
-        // The initial scan reads and may hash the whole folder; keep it off
-        // the async worker threads.
+        // Load the persisted index only: RPC and the control socket
+        // start serving last run's roots at once, and the initial scan
+        // runs right after startup through the gated scan path (below).
+        // Hashing a large volume no longer leaves the daemon deaf.
         let folder = folder.clone();
         let origin = local_origin.clone();
-        let s = tokio::task::spawn_blocking(move || FolderState::new(folder, origin))
+        let s = tokio::task::spawn_blocking(move || FolderState::load_index(folder, origin))
             .await
             .map_err(io::Error::other)??;
         Arc::new(RwLock::new(s))
@@ -452,6 +454,25 @@ pub async fn run_sync(
         &local_origin,
     )
     .await;
+
+    // The initial scan, now that RPC and the control socket are up. It
+    // runs under the reconcile gate like any other full rescan, so it
+    // cannot race a remote apply; peers are served the loaded index
+    // meanwhile (an object whose file changed while we were down may
+    // fail the receiver's hash check once and is then retried against
+    // the scanned state).
+    {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            tracing::info!("initial scan started");
+            let started = Instant::now();
+            handle_filesystem_event(&shared, Vec::new()).await;
+            tracing::info!(
+                "initial scan done elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+        });
+    }
 
     let mut announce_interval =
         tokio::time::interval(Duration::from_secs(announce_interval_secs.max(1)));

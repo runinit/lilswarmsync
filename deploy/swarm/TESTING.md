@@ -81,11 +81,12 @@ lilswarmsync status /data                   # every peer "synced", same root
 (The shell function runs the CLI inside the local task; use it for every
 command below.)
 
-Note: on a **pre-filled** volume the daemon answers nothing — no `ping`,
-no peers — until its first full scan of `/data` finishes hashing. The
-healthcheck allows 15 minutes for this (`--start-period=15m` in the
-Dockerfile); raise it if your volume is large and slow, or the task will
-be restarted in a loop before the scan ever completes.
+Note: on a **pre-filled** volume the daemon answers `ping` and serves
+peers from its saved index right away, while its first full scan of
+`/data` runs in the background. Changes made while a node was down
+appear once that scan finishes (`initial scan done` in the log). The
+healthcheck start period is 60 s, covering process start and index
+load only.
 
 Logs: `docker service logs -f lilswarmsync_lilswarmsync`. Expect
 `joined group via seed` and no `WARN` lines. A `seed ... did not resolve`

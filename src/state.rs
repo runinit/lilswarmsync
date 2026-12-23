@@ -136,7 +136,12 @@ enum ParentState {
 }
 
 impl FolderState {
-    pub fn new(root: PathBuf, origin: String) -> io::Result<Self> {
+    /// Load the persisted index (entries, clock, watermark) and derive
+    /// the trees from it, without scanning the folder. The daemon
+    /// serves this state over RPC immediately at startup; the initial
+    /// scan then runs through the normal gated scan path and corrects
+    /// anything that changed on disk while the daemon was down.
+    pub fn load_index(root: PathBuf, origin: String) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
         let state_dir = root.join(STATE_DIR);
         fs::create_dir_all(&state_dir)?;
@@ -173,6 +178,17 @@ impl FolderState {
         if state.prune_tombstones_covered_by_watermark() > 0 {
             state.save_entries();
         }
+        // Serve last run's roots until the first scan finishes.
+        state.tree = derive_tree(&state.entries);
+        state.live_tree = derive_live_tree(&state.entries);
+        Ok(state)
+    }
+
+    /// Load the persisted index and scan the folder before returning.
+    /// Test-only since the daemon moved to `load_index` + gated scan.
+    #[cfg(test)]
+    pub fn new(root: PathBuf, origin: String) -> io::Result<Self> {
+        let mut state = Self::load_index(root, origin)?;
         tracing::info!("scan started");
         let scan_start = std::time::Instant::now();
         let changes = state.rescan()?;
@@ -695,6 +711,7 @@ impl FolderState {
         Ok(empty)
     }
 
+    #[cfg(test)]
     pub fn rescan(&mut self) -> io::Result<Vec<Change>> {
         let mut job = self.take_scan_job();
         match job.observe_full() {
@@ -2915,6 +2932,33 @@ mod tests {
             state.lamport
         );
         assert!(state.rescan().unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_index_serves_saved_roots_without_scanning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("a.txt"), "original").unwrap();
+        let state = FolderState::new(root.clone(), "node-a".to_string()).unwrap();
+        let saved_root = state.root_hash();
+        assert_ne!(saved_root, [0; 32]);
+        drop(state);
+
+        // The file changes while "down". load_index must still serve
+        // the saved state (that is what RPC answers with until the
+        // initial scan finishes).
+        fs::write(root.join("a.txt"), "changed while down").unwrap();
+        fs::write(root.join("b.txt"), "new while down").unwrap();
+        let mut state = FolderState::load_index(root.clone(), "node-a".to_string()).unwrap();
+        assert_eq!(state.root_hash(), saved_root);
+        assert!(state.entries.contains_key("a.txt"));
+        assert!(!state.entries.contains_key("b.txt"));
+
+        // The scan then picks both changes up.
+        let changes = state.rescan().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_ne!(state.root_hash(), saved_root);
+        assert!(state.entries.contains_key("b.txt"));
     }
 
     #[test]
