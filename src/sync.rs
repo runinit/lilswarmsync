@@ -305,7 +305,15 @@ async fn reconcile_node(
         )));
     }
 
-    reconcile_entries(ctx, prefix, local_node.as_ref(), &remote_node, changes).await?;
+    // When this node's own entries are unchanged and only a child
+    // directory differs, fetching every entry here would be a wasted
+    // round trip (the common case while walking towards one edit).
+    let entries_unchanged = local_node
+        .as_ref()
+        .is_some_and(|local| local.entries == remote_node.entries);
+    if !entries_unchanged {
+        reconcile_entries(ctx, prefix, local_node.as_ref(), &remote_node, changes).await?;
+    }
     queue_changed_children(prefix, local_node.as_ref(), &remote_node, stack);
     Ok(())
 }
@@ -919,6 +927,31 @@ mod tests {
         async fn rescan(&self) {
             self.state.write().await.rescan().unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flat_directory_spanning_multiple_entry_pages_syncs() {
+        // 1100 files in one directory = three 512-entry pages.
+        let files: Vec<(String, String)> = (0..1100)
+            .map(|i| (format!("flat/file-{i:04}.txt"), format!("c{i}")))
+            .collect();
+        let a = TestNode::start(&files).await;
+        let b = TestNode::start(&[]).await;
+        let rpc = b.client_for(&a).await;
+        a.trust(&b).await;
+        b.trust(&a).await;
+
+        let entries = rpc.get_entries(a.id, "flat").await.unwrap();
+        assert_eq!(entries.len(), 1100);
+
+        let changes = b.pull(&rpc, &a).await;
+        assert!(changes.len() >= 1100, "got {} changes", changes.len());
+        assert_eq!(b.read("flat/file-0000.txt"), "c0");
+        assert_eq!(b.read("flat/file-1099.txt"), "c1099");
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

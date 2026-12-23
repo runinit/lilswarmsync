@@ -35,6 +35,16 @@ pub enum RequestMessage {
         request_id: u64,
         prefix: String,
     },
+    /// Paged form of `GetEntries` (additive): entries of `prefix` in
+    /// name order, `limit` at a time starting at `offset`. Old peers
+    /// cannot parse this variant; new clients fall back to
+    /// `GetEntries` when it fails.
+    GetEntriesPage {
+        request_id: u64,
+        prefix: String,
+        offset: u64,
+        limit: u64,
+    },
     GetObject {
         request_id: u64,
         content_hash: [u8; 32],
@@ -93,6 +103,12 @@ pub enum ResponseMessage {
     Entries {
         request_id: u64,
         entries: Vec<Entry>,
+    },
+    EntriesPage {
+        request_id: u64,
+        entries: Vec<Entry>,
+        /// Offset of the next page, or `None` on the last page.
+        next_offset: Option<u64>,
     },
     ObjectHeader {
         request_id: u64,

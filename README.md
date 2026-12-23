@@ -348,9 +348,11 @@ being tracked locally; they are **not** deleted on remote peers.
 
 ## Limits
 
-- A single directory can hold only as many entries as fit in one 16 MiB
-  protocol message (roughly 50k–100k files, depending on name length);
-  past that, that directory fails to sync until entry pagination lands.
+- Entry lists are fetched in pages, so a single directory can hold far
+  more files than fit in one 16 MiB protocol message. The next ceiling
+  is the directory's tree node itself (one hash per entry in a single
+  message, roughly a few hundred thousand files per directory); past
+  that, that directory fails to sync.
 - Filenames must be valid UTF-8. Non-UTF-8 names are skipped with a
   warning, never renamed or mangled.
 - Symlinks with absolute targets or targets containing `..` are not

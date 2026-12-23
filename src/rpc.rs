@@ -208,7 +208,62 @@ impl RpcClient {
         }
     }
 
+    /// All entries under `prefix`, fetched in pages so a directory
+    /// whose entry list exceeds the 16 MiB message cap still syncs.
+    /// Peers too old to know the paged request fail it; those get the
+    /// legacy single-shot request (and keep the old cap).
     pub async fn get_entries(&self, peer: NodeId, prefix: &str) -> io::Result<Vec<Entry>> {
+        match self.get_entries_paged(peer, prefix).await {
+            Ok(entries) => Ok(entries),
+            Err(err) => {
+                tracing::debug!("paged GetEntries failed for {peer} ({err}); trying legacy");
+                self.get_entries_legacy(peer, prefix).await
+            }
+        }
+    }
+
+    async fn get_entries_paged(&self, peer: NodeId, prefix: &str) -> io::Result<Vec<Entry>> {
+        const PAGE_LIMIT: u64 = 512;
+        let mut all = Vec::new();
+        let mut offset: u64 = 0;
+        loop {
+            let request_id = next_request_id();
+            let request = RequestMessage::GetEntriesPage {
+                request_id,
+                prefix: prefix.to_string(),
+                offset,
+                limit: PAGE_LIMIT,
+            };
+            let (mut page, next_offset) = match self.round_trip(peer, request).await? {
+                ResponseMessage::EntriesPage {
+                    request_id: actual,
+                    entries,
+                    next_offset,
+                } if actual == request_id => (entries, next_offset),
+                ResponseMessage::Error {
+                    request_id: actual,
+                    message,
+                } if actual == request_id => return Err(io::Error::other(message)),
+                response => {
+                    return Err(io::Error::other(format!(
+                        "unexpected GetEntriesPage response from {peer}: {response:?}"
+                    )));
+                }
+            };
+            all.append(&mut page);
+            match next_offset {
+                None => return Ok(all),
+                Some(next) if next > offset => offset = next,
+                Some(next) => {
+                    return Err(io::Error::other(format!(
+                        "peer {peer} returned non-advancing page offset {next} after {offset}"
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn get_entries_legacy(&self, peer: NodeId, prefix: &str) -> io::Result<Vec<Entry>> {
         let request_id = next_request_id();
         let request = RequestMessage::GetEntries {
             request_id,
@@ -707,6 +762,37 @@ async fn rebuild(
         )));
     }
     Ok(())
+}
+
+/// Entries directly under `prefix`, in name order (the node's
+/// `BTreeMap` order), which paging offsets index into.
+fn entries_for_prefix(state: &FolderState, prefix: &str) -> Vec<Entry> {
+    let Some(node) = state.node(prefix) else {
+        return Vec::new();
+    };
+    let prefix = prefix.trim_matches('/');
+    node.entries
+        .keys()
+        .filter_map(|name| {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            state.entry(&path)
+        })
+        .collect()
+}
+
+/// One page of `all` plus the next offset, if any. `limit` is clamped
+/// so a peer cannot ask for an unbounded page; offsets past the end
+/// yield an empty last page.
+fn page_slice<T>(all: &[T], offset: u64, limit: u64) -> (&[T], Option<u64>) {
+    let limit = limit.clamp(1, 4096) as usize;
+    let start = (offset as usize).min(all.len());
+    let end = (start + limit).min(all.len());
+    let next = (end < all.len()).then_some(end as u64);
+    (&all[start..end], next)
 }
 
 async fn request_object_header(
@@ -1285,25 +1371,27 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
-            let entries = match state.node(&prefix) {
-                None => Vec::new(),
-                Some(node) => node
-                    .entries
-                    .keys()
-                    .filter_map(|name| {
-                        let prefix = prefix.trim_matches('/');
-                        let path = if prefix.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{prefix}/{name}")
-                        };
-                        state.entry(&path)
-                    })
-                    .collect(),
-            };
             ResponseMessage::Entries {
                 request_id,
-                entries,
+                entries: entries_for_prefix(&state, &prefix),
+            }
+        }
+        RequestMessage::GetEntriesPage {
+            request_id,
+            prefix,
+            offset,
+            limit,
+        } => {
+            if let Err(e) = check_member(group, peer, request_id).await {
+                return e;
+            }
+            let state = state.read().await;
+            let all = entries_for_prefix(&state, &prefix);
+            let (entries, next_offset) = page_slice(&all, offset, limit);
+            ResponseMessage::EntriesPage {
+                request_id,
+                entries: entries.to_vec(),
+                next_offset,
             }
         }
         RequestMessage::Announce {
@@ -1428,6 +1516,27 @@ mod tests {
             at += b;
         }
         assert_eq!(spent, CONNECT_BUDGET);
+    }
+
+    #[test]
+    fn page_slice_walks_and_clamps() {
+        let all: Vec<u32> = (0..10).collect();
+        let (page, next) = page_slice(&all, 0, 4);
+        assert_eq!(page, &[0, 1, 2, 3]);
+        assert_eq!(next, Some(4));
+        let (page, next) = page_slice(&all, 8, 4);
+        assert_eq!(page, &[8, 9]);
+        assert_eq!(next, None);
+        let (page, next) = page_slice(&all, 99, 4);
+        assert!(page.is_empty());
+        assert_eq!(next, None);
+        // Limit clamped to [1, 4096].
+        let (page, _) = page_slice(&all, 0, 0);
+        assert_eq!(page.len(), 1);
+        let big: Vec<u32> = (0..9000).collect();
+        let (page, next) = page_slice(&big, 0, u64::MAX);
+        assert_eq!(page.len(), 4096);
+        assert_eq!(next, Some(4096));
     }
 
     #[test]
