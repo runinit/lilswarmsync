@@ -291,15 +291,6 @@ impl RpcClient {
 
     /// Send a streaming request, preferring a pooled connection and
     /// retrying once on a fresh one if the pooled connection is stale.
-    async fn open_stream(
-        &self,
-        peer: NodeId,
-        request: &RequestMessage,
-    ) -> io::Result<(NoiseConnection, ResponseMessage)> {
-        self.open_stream_timed(peer, request, OBJECT_HEADER_TIMEOUT)
-            .await
-    }
-
     async fn open_stream_timed(
         &self,
         peer: NodeId,
