@@ -35,6 +35,18 @@ const CONNECT_PER_ENDPOINT: Duration = Duration::from_secs(10);
 fn attempt_budget(deadline: Instant, now: Instant, per_attempt: Duration) -> Option<Duration> {
     (deadline > now).then(|| per_attempt.min(deadline - now))
 }
+
+/// How long to wait for an object header. For `GetChunkList` the
+/// sender must read and chunk the whole object before it can reply,
+/// so a flat 30 s silently degrades multi-GiB deltas on slow disks
+/// into full transfers. Scale with size at a pessimistic chunking
+/// rate, capped so a wedged peer still times out eventually.
+fn object_header_timeout(expected_size: u64) -> Duration {
+    const ASSUMED_CHUNK_BYTES_PER_SEC: u64 = 32 * 1024 * 1024;
+    const MAX_HEADER_TIMEOUT: Duration = Duration::from_secs(1800);
+    let scaled = Duration::from_secs(expected_size / ASSUMED_CHUNK_BYTES_PER_SEC);
+    (OBJECT_HEADER_TIMEOUT + scaled).min(MAX_HEADER_TIMEOUT)
+}
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -284,14 +296,24 @@ impl RpcClient {
         peer: NodeId,
         request: &RequestMessage,
     ) -> io::Result<(NoiseConnection, ResponseMessage)> {
+        self.open_stream_timed(peer, request, OBJECT_HEADER_TIMEOUT)
+            .await
+    }
+
+    async fn open_stream_timed(
+        &self,
+        peer: NodeId,
+        request: &RequestMessage,
+        header_timeout: Duration,
+    ) -> io::Result<(NoiseConnection, ResponseMessage)> {
         if let Some(mut pooled) = self.pool.checkout(peer) {
-            match request_object_header(peer, &mut pooled, request).await {
+            match request_object_header_timed(peer, &mut pooled, request, header_timeout).await {
                 Ok(header) => return Ok((pooled, header)),
                 Err(err) => tracing::debug!("pooled connection to {peer} stale, retrying: {err}"),
             }
         }
         let mut conn = self.connect(peer).await?;
-        let header = request_object_header(peer, &mut conn, request).await?;
+        let header = request_object_header_timed(peer, &mut conn, request, header_timeout).await?;
         Ok((conn, header))
     }
 
@@ -329,7 +351,9 @@ impl RpcClient {
             request_id,
             content_hash,
         };
-        let (mut conn, header) = self.open_stream(peer, &request).await?;
+        let (mut conn, header) = self
+            .open_stream_timed(peer, &request, object_header_timeout(expected_size))
+            .await?;
         let (size, params, count) = match header {
             ResponseMessage::ChunkListHeader {
                 request_id: actual,
@@ -699,7 +723,16 @@ async fn request_object_header(
     conn: &mut NoiseConnection,
     request: &RequestMessage,
 ) -> io::Result<ResponseMessage> {
-    rpc_timeout(OBJECT_HEADER_TIMEOUT, "read object header", peer, async {
+    request_object_header_timed(peer, conn, request, OBJECT_HEADER_TIMEOUT).await
+}
+
+async fn request_object_header_timed(
+    peer: NodeId,
+    conn: &mut NoiseConnection,
+    request: &RequestMessage,
+    timeout_after: Duration,
+) -> io::Result<ResponseMessage> {
+    rpc_timeout(timeout_after, "read object header", peer, async {
         conn.send_json(request).await?;
         conn.recv_json().await
     })
@@ -1404,6 +1437,26 @@ mod tests {
             at += b;
         }
         assert_eq!(spent, CONNECT_BUDGET);
+    }
+
+    #[test]
+    fn object_header_timeout_scales_with_size_and_caps() {
+        assert_eq!(object_header_timeout(0), OBJECT_HEADER_TIMEOUT);
+        assert_eq!(
+            object_header_timeout(1024 * 1024),
+            OBJECT_HEADER_TIMEOUT,
+            "small objects keep the flat timeout"
+        );
+        // 3.2 GiB at 32 MiB/s = 100 s over the base 30 s.
+        assert_eq!(
+            object_header_timeout(100 * 32 * 1024 * 1024),
+            Duration::from_secs(130)
+        );
+        assert_eq!(
+            object_header_timeout(u64::MAX),
+            Duration::from_secs(1800),
+            "capped"
+        );
     }
 
     #[tokio::test]

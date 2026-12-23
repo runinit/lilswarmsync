@@ -541,6 +541,14 @@ impl Drop for RecvTmp {
     }
 }
 
+/// Whether chunking `basis_len` bytes locally can plausibly pay for
+/// itself against a `target_len` object. A basis many times larger
+/// than the target costs a full local read to save at most one target
+/// transfer, and the idle connection may not survive the wait.
+fn basis_worth_chunking(basis_len: u64, target_len: u64) -> bool {
+    basis_len <= target_len.saturating_mul(4)
+}
+
 /// Fetch an object into `dest`, as a delta against the local copy of the
 /// same path when there is one worth using, otherwise in full.
 async fn download_object(
@@ -554,7 +562,10 @@ async fn download_object(
 ) -> io::Result<()> {
     if expected_size >= crate::delta::DELTA_MIN_SIZE {
         let basis = state.read().await.delta_basis(&entry.path);
-        if let Some(basis) = basis {
+        if let Some(basis) = basis.filter(|basis| {
+            std::fs::metadata(basis)
+                .is_ok_and(|meta| basis_worth_chunking(meta.len(), expected_size))
+        }) {
             match rpc
                 .get_object_delta(peer, content_hash, expected_size, &basis, dest)
                 .await
@@ -642,6 +653,16 @@ fn normalize_prefix(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basis_worth_chunking_rejects_much_larger_basis() {
+        assert!(basis_worth_chunking(0, 100));
+        assert!(basis_worth_chunking(100, 100));
+        assert!(basis_worth_chunking(400, 100));
+        assert!(!basis_worth_chunking(401, 100));
+        assert!(!basis_worth_chunking(1 << 40, 1 << 20));
+        assert!(basis_worth_chunking(u64::MAX, u64::MAX));
+    }
 
     #[tokio::test]
     async fn aborted_download_leader_wakes_waiters_and_allows_retry() {
