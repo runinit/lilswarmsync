@@ -47,6 +47,17 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Per-peer limit for one `GetRoot` while polling; an unreachable peer
 /// must not stall the whole barrier.
 const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A client that connects but never sends a request line is dropped.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Client-side grace past a barrier's own timeout before the CLI gives
+/// up on a wedged daemon.
+const CLIENT_GRACE: Duration = Duration::from_secs(30);
+/// Client-side limits for commands whose server side has no timeout of
+/// its own. A rescan of a large folder legitimately takes a long time;
+/// the others should answer at once.
+const CLIENT_TIMEOUT_PING: Duration = Duration::from_secs(10);
+const CLIENT_TIMEOUT_STATUS: Duration = Duration::from_secs(30);
+const CLIENT_TIMEOUT_RESCAN: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -123,9 +134,14 @@ pub fn remove_socket(state_dir: &Path) {
 async fn serve(stream: UnixStream, shared: &DaemonShared, info: &DaemonInfo) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    BufReader::new(read.take(MAX_REQUEST_BYTES))
-        .read_line(&mut line)
-        .await?;
+    // Only the request read is time-bounded; handling a flush/wait may
+    // legitimately run for its full requested timeout.
+    tokio::time::timeout(
+        REQUEST_READ_TIMEOUT,
+        BufReader::new(read.take(MAX_REQUEST_BYTES)).read_line(&mut line),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control request read timed out"))??;
     let response = match serde_json::from_str::<ControlRequest>(line.trim()) {
         Ok(request) => handle(request, shared, info).await,
         Err(err) => json!({ "ok": false, "error": format!("bad request: {err}") }),
@@ -280,8 +296,32 @@ async fn probe(
     (matched, lagging)
 }
 
+/// How long the CLI waits for one control request before giving up.
+/// Without this, a wedged daemon hangs the CLI forever.
+fn client_timeout(request: &ControlRequest) -> Duration {
+    match request {
+        ControlRequest::Ping => CLIENT_TIMEOUT_PING,
+        ControlRequest::Status => CLIENT_TIMEOUT_STATUS,
+        ControlRequest::Rescan => CLIENT_TIMEOUT_RESCAN,
+        ControlRequest::Flush { timeout_ms, .. } | ControlRequest::Wait { timeout_ms, .. } => {
+            Duration::from_millis((*timeout_ms).min(MAX_TIMEOUT_MS)) + CLIENT_GRACE
+        }
+    }
+}
+
 /// Client side, used by the `flush`, `wait` and `rescan` subcommands.
 pub async fn request(folder: &Path, request: &ControlRequest) -> io::Result<Value> {
+    tokio::time::timeout(client_timeout(request), request_inner(folder, request))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "daemon did not answer on its control socket in time; it may be wedged",
+            )
+        })?
+}
+
+async fn request_inner(folder: &Path, request: &ControlRequest) -> io::Result<Value> {
     let path = socket_path(folder);
     let mut stream = UnixStream::connect(&path).await.map_err(|err| {
         io::Error::new(
@@ -328,5 +368,25 @@ mod tests {
             ControlRequest::Ping
         );
         assert!(serde_json::from_str::<ControlRequest>(r#"{"cmd":"rm -rf"}"#).is_err());
+    }
+
+    #[test]
+    fn client_timeouts_bound_every_command() {
+        assert_eq!(client_timeout(&ControlRequest::Ping), CLIENT_TIMEOUT_PING);
+        assert_eq!(
+            client_timeout(&ControlRequest::Wait {
+                min_peers: Some(1),
+                timeout_ms: 5_000,
+            }),
+            Duration::from_millis(5_000) + CLIENT_GRACE
+        );
+        // An over-max request is clamped to the server-side cap + grace.
+        assert_eq!(
+            client_timeout(&ControlRequest::Flush {
+                min_peers: None,
+                timeout_ms: u64::MAX,
+            }),
+            Duration::from_millis(MAX_TIMEOUT_MS) + CLIENT_GRACE
+        );
     }
 }

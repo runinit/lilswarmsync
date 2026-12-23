@@ -156,7 +156,16 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
     match (daemon, &live) {
         (None, _) => println!("daemon    stopped"),
         (Some((pid, recorded)), live) => {
-            let mut line = format!("daemon    running   pid {pid}");
+            // A daemon known only from its status snapshot, or one whose
+            // process identity cannot be checked, is labelled unverified
+            // rather than plainly "running": the pid may belong to a
+            // different PID namespace (the container/host case).
+            let verified = recorded && process_is_lilswarmsync(pid) == Some(true);
+            let mut line = if verified {
+                format!("daemon    running   pid {pid}")
+            } else {
+                format!("daemon    unverified pid {pid} (identity not confirmed)")
+            };
             if !recorded {
                 line.push_str(" (foreground)");
             }
@@ -337,21 +346,52 @@ fn peer_name_suffix(addresses: &HashMap<NodeId, PeerInfo>, id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `pid` is a lilswarmsync process, when that can be checked:
+/// `Some(true/false)` from the executable or command name, `None` when
+/// neither source answers (other PID namespaces, non-Linux, races).
+fn process_is_lilswarmsync(pid: i32) -> Option<bool> {
+    let name_is_ours = |name: &str| name == "lilswarmsync" || name.starts_with("lilswarmsync-");
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe"))
+            && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+        {
+            return Some(name_is_ours(name.trim_end_matches(" (deleted)")));
+        }
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+            return Some(name_is_ours(comm.trim()));
+        }
+    }
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let comm = String::from_utf8_lossy(&output.stdout);
+    let base = comm.trim().rsplit('/').next().unwrap_or("");
+    (!base.is_empty()).then(|| name_is_ours(base))
+}
+
 /// The running daemon's pid and whether it came from `daemon.pid`.
 /// Foreground daemons (`watch`, `join`) do not write `daemon.pid`, so the
-/// pid in their status snapshot is checked as well.
+/// pid in their status snapshot is checked as well. A pid that is alive
+/// but provably some other program (a recycled pid, or a container's
+/// pid 1 seen from the host) does not count as the daemon.
 fn find_running_daemon(state_dir: &Path) -> Option<(i32, bool)> {
     let alive = |pid: i32| pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
+    let daemon_alive = |pid: i32| alive(pid) && process_is_lilswarmsync(pid) != Some(false);
     let recorded = fs::read_to_string(state_dir.join(PID_FILE))
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok());
-    if let Some(pid) = recorded.filter(|pid| alive(*pid)) {
+    if let Some(pid) = recorded.filter(|pid| daemon_alive(*pid)) {
         return Some((pid, true));
     }
     let snapshot: live::LiveStatus =
         serde_json::from_slice(&fs::read(state_dir.join(live::STATUS_FILE)).ok()?).ok()?;
     let pid = i32::try_from(snapshot.pid).ok()?;
-    alive(pid).then_some((pid, false))
+    daemon_alive(pid).then_some((pid, false))
 }
 
 fn read_stored_lamport(state_dir: &Path) -> u64 {
@@ -511,6 +551,26 @@ pub fn stop_cmd(state_dir: &Path) -> io::Result<()> {
         .parse()
         .map_err(|_| io::Error::other("invalid PID file"))?;
 
+    // Never signal a pid that is not provably the daemon: pids get
+    // recycled, and a stale file must not become a way to kill an
+    // unrelated process.
+    match process_is_lilswarmsync(pid) {
+        Some(true) => {}
+        Some(false) => {
+            return Err(io::Error::other(format!(
+                "PID file names process {pid}, which is not lilswarmsync; not signalling it \
+                 (remove {} if it is stale)",
+                pid_path.display()
+            )));
+        }
+        None => {
+            return Err(io::Error::other(format!(
+                "cannot verify that process {pid} is lilswarmsync; not signalling it \
+                 (stop it by hand if it is the daemon)"
+            )));
+        }
+    }
+
     let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
     if rc != 0 {
         let err = io::Error::last_os_error();
@@ -624,6 +684,26 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_refuses_to_signal_a_non_daemon_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".lil");
+        fs::create_dir(&state_dir).unwrap();
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        fs::write(state_dir.join(PID_FILE), sleeper.id().to_string()).unwrap();
+
+        let err = stop_cmd(&state_dir).unwrap_err();
+        assert!(err.to_string().contains("not lilswarmsync"), "{err}");
+        // The unrelated process is still alive and had to be killed by us.
+        assert!(sleeper.try_wait().unwrap().is_none());
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
     }
 
     #[test]

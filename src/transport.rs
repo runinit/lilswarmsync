@@ -40,6 +40,9 @@ impl NoiseConnection {
     /// The caller bounds the whole call with its own connect timeout.
     pub async fn connect(endpoint: &str, identity: &Identity) -> io::Result<Self> {
         let stream = TcpStream::connect(endpoint).await?;
+        // Frames are small (16 KiB) and request/response shaped; Nagle
+        // would add a round-trip delay to every exchange.
+        let _ = stream.set_nodelay(true);
         let mut noise = snow::Builder::new(
             NOISE_PATTERN
                 .parse()
@@ -82,6 +85,7 @@ impl NoiseConnection {
     /// exchange shares one deadline, so an unauthenticated client cannot
     /// hold the connection open by stalling after the first frame.
     pub async fn accept(stream: TcpStream, identity: &Identity) -> io::Result<Self> {
+        let _ = stream.set_nodelay(true);
         timeout_io(HANDSHAKE_TIMEOUT, Self::accept_inner(stream, identity)).await
     }
 
