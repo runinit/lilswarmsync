@@ -113,7 +113,9 @@ pass "no recv-* files left"
 kill $PB
 wait $PB 2>/dev/null || true
 echo while-down >"$W/A/while-down.txt"
-sleep 1
+# Index it on A deterministically; B must then pull it on startup
+# (its post-scan peer probe), not merely match A's pre-write root.
+"$BIN" rescan "$W/A" >/dev/null || fail "rescan A"
 start_b
 wait_for_socket "$W/B"
 "$BIN" wait "$W/B" --peers 1 --timeout-secs 20 >/dev/null || fail "wait after restart"

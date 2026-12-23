@@ -466,6 +466,8 @@ pub async fn run_sync(
     // the scanned state).
     {
         let shared = shared.clone();
+        let rpc_client = rpc_client.clone();
+        let bootstrap = bootstrap.clone();
         tokio::spawn(async move {
             tracing::info!("initial scan started");
             let started = Instant::now();
@@ -474,6 +476,8 @@ pub async fn run_sync(
                 "initial scan done elapsed_ms={}",
                 started.elapsed().as_millis()
             );
+            // Catch up on anything peers announced while we were down.
+            probe_all_peers(&rpc_client, &shared, &bootstrap);
         });
     }
 
@@ -1347,12 +1351,38 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
         tracing::debug!("coalesced reconcile request for peer {peer}");
         return;
     }
+    spawn_probe_runner(rpc_client, shared, peer);
+}
 
+/// Run `peer`'s queued reconciles until none are left.
+fn spawn_probe_runner(rpc_client: RpcClient, shared: DaemonShared, peer: NodeId) {
     tokio::spawn(async move {
         while let Some(request) = shared.probe_coalescer.take_next(peer) {
             run_probe(&rpc_client, &shared, peer, request).await;
         }
     });
+}
+
+/// Ask every known peer for its current root and reconcile if it
+/// differs. Used once after the initial scan: announcements a peer
+/// sent while this daemon was down are gone, and without this a
+/// restarted node would wait for the next heartbeat (60 s) to catch
+/// up. The zero roots are placeholders — with
+/// `use_advertised_root: false` the probe fetches the real root
+/// first and no-ops when it matches.
+fn probe_all_peers(rpc_client: &RpcClient, shared: &DaemonShared, peers: &[NodeId]) {
+    for &peer in peers {
+        let request = ProbeRequest {
+            state_root: [0; 32],
+            live_root: [0; 32],
+            lamport: 0,
+            hint: None,
+            use_advertised_root: false,
+        };
+        if shared.probe_coalescer.offer(peer, request) {
+            spawn_probe_runner(rpc_client.clone(), shared.clone(), peer);
+        }
+    }
 }
 
 async fn run_probe(
