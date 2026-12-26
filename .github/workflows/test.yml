@@ -24,6 +24,11 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Two-node integrity checks
+        run: |
+          cargo build --locked
+          python3 scripts/test-integrity.py
+
   audit:
     runs-on: ubuntu-latest
     steps:

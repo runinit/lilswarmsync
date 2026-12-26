@@ -22,7 +22,7 @@ Start here. Each item gets a focused regression and a small commit.
 An unchecked item still needs work. The failure examples in E–G were
 observed on disposable local nodes unless marked as inspection.
 
-- [ ] **E1 · P0 · Reject incomplete full transfers.** A 70,000-byte write
+- [x] **E1 · P0 · Reject incomplete full transfers.** A 70,000-byte write
   under a 65,536-byte receiver limit returned success. The normal watcher
   propagated the shorter file back to the writer. Flush pending writes,
   check the actual length and sync the file before install, including
@@ -30,6 +30,11 @@ observed on disposable local nodes unless marked as inspection.
   on new and existing files. Require failed acknowledgement, intact
   source and old destination, unchanged receiver index, no leaked temps
   and a successful retry after lifting the limit.
+  Local result on Linux, 2026-12-25. All three cases in
+  `python3 scripts/test-integrity.py` failed before the change and passed
+  afterwards, including delta fallback. The original watcher probe kept
+  all 70,000 bytes and the receiver installed and indexed nothing.
+  The workflow now runs the regressions after a locked debug build.
 - [ ] **E2 · P1 · Bind hashes to verified observations (B2).** Replacing an
   open 192 MiB file with the same size, mode and mtime left the old hash
   cached for the new inode through two full rescans. Hash an open handle,

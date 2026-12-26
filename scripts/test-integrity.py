@@ -1,0 +1,128 @@
+"""Linux fault tests. Run with python3 scripts/test-integrity.py after cargo build."""
+
+import json
+import os
+from pathlib import Path
+import resource
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+BINARY = Path(__file__).resolve().parents[1] / "target/debug/lilswarmsync"
+ENV = {**os.environ, "RUST_LOG": "info", "TOKIO_WORKER_THREADS": "4", "LC_ALL": "C"}
+ENV.pop("LILSWARMSYNC_SEEDS", None)
+
+
+def cli(*args, check=True):
+    return subprocess.run(
+        [BINARY, *args], env=ENV, capture_output=True, text=True, check=check, timeout=20
+    )
+
+
+def ignore_size_signal():
+    # Only this child should get EFBIG instead of dying when we lower its limit.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+class IntegrityTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir="/tmp", prefix="lss-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.a, self.b = self.root / "a", self.root / "b"
+        self.key = self.root / "key"
+        self.key.write_text(cli("keygen").stdout)
+
+    def start(self, folder, *extra):
+        folder.mkdir(exist_ok=True)
+        args = [BINARY, "watch", folder, "--group-key-file", self.key, *extra]
+        if folder == self.b:
+            port = (self.a / ".lil/port").read_text().strip()
+            args.extend(["--seed", f"127.0.0.1:{port}"])
+        log = folder.with_suffix(".log")
+        with log.open("w") as out:
+            child = subprocess.Popen(
+                args, env=ENV, stdout=out, stderr=subprocess.STDOUT,
+                preexec_fn=ignore_size_signal if folder == self.b else None,
+            )
+        self.addCleanup(stop, child)
+        deadline = time.monotonic() + 10
+        while "initial scan done" not in log.read_text():
+            if child.poll() is not None or time.monotonic() >= deadline:
+                self.fail(log.read_text())
+            time.sleep(0.02)
+        return child
+
+    def pair(self, *extra):
+        self.writer = self.start(self.a, *extra)
+        self.receiver = self.start(self.b, *extra)
+        cli("wait", self.a, "--peers", "1", "--timeout-secs", "10")
+
+    def flush(self):
+        cli("flush", self.a, "--peers", "1", "--timeout-secs", "10")
+
+    def check_write_failure(self, size, limit, overwrite=False, delta=False):
+        self.pair()
+        src, dst = self.a / "payload", self.b / "payload"
+        if overwrite:
+            src.write_bytes(b"keep the original")
+            self.flush()
+            self.assertEqual(dst.read_bytes(), src.read_bytes())
+
+        def index():
+            return cli("dump-state", self.b, "--prefix", "payload").stdout
+
+        before = index()
+        self.assertEqual(bool(before.strip()), overwrite)
+        original = resource.prlimit(self.receiver.pid, resource.RLIMIT_FSIZE)
+        resource.prlimit(self.receiver.pid, resource.RLIMIT_FSIZE, (limit, original[1]))
+        data = b"a" * size
+        src.write_bytes(data)
+        ack = cli("flush", self.a, "--peers", "1", "--timeout-secs", "3", check=False)
+        self.assertNotEqual(ack.returncode, 0, ack.stdout)
+        self.assertFalse(json.loads(ack.stdout)["ok"])
+        log = self.b.with_suffix(".log").read_text()
+        self.assertIn("File too large", log)
+        if delta:
+            self.assertIn("falling back to full", log)
+        self.assertIsNone(self.writer.poll())
+        self.assertIsNone(self.receiver.poll())
+        self.assertEqual(src.read_bytes(), data)
+        self.assertEqual(index(), before)
+        if overwrite:
+            self.assertEqual(dst.read_bytes(), b"keep the original")
+        else:
+            self.assertFalse(dst.exists())
+        self.assertEqual(list((self.b / ".lil").glob("recv-*")), [])
+
+        resource.prlimit(self.receiver.pid, resource.RLIMIT_FSIZE, original)
+        self.flush()
+        self.assertEqual(src.read_bytes(), data)
+        self.assertEqual(dst.read_bytes(), data)
+        self.assertEqual(json.loads(index())["size"], size)
+
+    def test_failed_last_frame(self):
+        self.check_write_failure(70_000, 65_536)
+
+    def test_failed_single_frame_overwrite(self):
+        self.check_write_failure(15_000, 12_000, overwrite=True)
+
+    def test_failed_delta_and_full_fallback(self):
+        self.check_write_failure(300_000, 294_912, overwrite=True, delta=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

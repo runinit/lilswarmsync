@@ -752,7 +752,7 @@ async fn rebuild(
         out.write_all(&buf).await?;
     }
     out.flush().await?;
-    out.into_inner().sync_all().await?;
+    sync_received_file(out.into_inner(), plan.reused_bytes + plan.fetch_bytes).await?;
     let actual = *whole.finalize().as_bytes();
     if actual != content_hash {
         return Err(io::Error::other(format!(
@@ -1427,6 +1427,18 @@ async fn handle_request(
     }
 }
 
+/// Both transfer modes hash the input bytes. Check the output separately
+/// before allowing the caller to install the staged file.
+async fn sync_received_file(file: tokio::fs::File, expected: u64) -> io::Result<()> {
+    let actual = file.metadata().await?.len();
+    if actual != expected {
+        return Err(io::Error::other(format!(
+            "received file size mismatch: expected {expected}, got {actual}"
+        )));
+    }
+    file.sync_all().await
+}
+
 async fn stream_to_file(
     peer: NodeId,
     conn: &mut NoiseConnection,
@@ -1453,7 +1465,10 @@ async fn stream_to_file(
         remaining -= to_read as u64;
     }
 
-    file.sync_all().await?;
+    // Tokio may still have the last write in flight. Only a subsequent
+    // write or flush reports its failure, even if sync_all succeeds.
+    file.flush().await?;
+    sync_received_file(file, size).await?;
 
     let actual_hash = *hasher.finalize().as_bytes();
     if actual_hash != expected_hash {
