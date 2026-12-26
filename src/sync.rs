@@ -201,6 +201,43 @@ pub async fn reconcile_with_peer(
     .await
 }
 
+/// Called under the reconcile gate for both local scans and remote rule changes.
+pub(crate) async fn scan_paths(
+    state: &RwLock<FolderState>,
+    paths: Vec<PathBuf>,
+) -> io::Result<Vec<Change>> {
+    // Scanning stats, hashes, and sleeps waiting for unstable files; run it
+    // on the blocking pool so a slow file cannot stall the async workers
+    // serving RPCs and announcements.
+    let job = state.write().await.take_scan_job();
+    let observed = tokio::task::spawn_blocking(move || {
+        let mut job = job;
+        let observation = if paths.is_empty() {
+            job.observe_full()
+        } else {
+            job.observe_paths(paths)
+        };
+        (job, observation)
+    })
+    .await;
+    let (job, observation) = match observed {
+        Ok(result) => result,
+        Err(err) => {
+            state.write().await.require_full_scan();
+            return Err(io::Error::other(err));
+        }
+    };
+    let mut state = state.write().await;
+    let observation = match observation {
+        Ok(observation) => observation,
+        Err(err) => {
+            state.abort_scan(job);
+            return Err(err);
+        }
+    };
+    state.finish_scan(job, observation)
+}
+
 pub async fn reconcile_with_advertised_root(
     rpc: RpcClient,
     state: Arc<RwLock<FolderState>>,
@@ -248,12 +285,16 @@ pub async fn reconcile_with_advertised_root(
             .iter()
             // Never canonicalize descendants through a replacement link
             // or try to rescan a path underneath a regular file.
-            .filter(|c| c.new.kind == EntryKind::Tombstone && !s.has_non_dir_ancestor(&c.path))
+            .filter(|c| {
+                c.new.kind == EntryKind::Tombstone
+                    && c.path != crate::ignore::IGNORE_FILE_NAME
+                    && !s.has_non_dir_ancestor(&c.path)
+            })
             .map(|c| s.root().join(&c.path))
             .collect()
     };
     if !tombstoned.is_empty() {
-        changes.extend(state.write().await.apply_paths(tombstoned)?);
+        changes.extend(scan_paths(&state, tombstoned).await?);
     }
 
     match ctx.incomplete {
@@ -347,6 +388,45 @@ impl From<TreeHint> for HintedNodes {
     }
 }
 
+/// A changed rule file is a prerequisite for deciding which siblings may
+/// be received. Fail closed if it cannot be fetched or the rescan fails.
+async fn apply_ignore_file(
+    ctx: &ReconcileContext<'_>,
+    entry: crate::state::Entry,
+    changes: &mut Vec<Change>,
+) -> io::Result<()> {
+    let tmp = if entry.kind == EntryKind::File {
+        let hash = entry
+            .content_hash
+            .ok_or_else(|| io::Error::other("missing .nolil hash"))?;
+        let received = fetch_object_once(
+            ctx.downloads.clone(),
+            ctx.rpc.clone(),
+            Arc::clone(ctx.state),
+            ctx.peer,
+            hash,
+            entry.size,
+            &entry,
+        )
+        .await?
+        .ok_or_else(|| io::Error::other(".nolil transfer still in progress"))?;
+        Some(received.into_path())
+    } else {
+        None
+    };
+    {
+        let mut state = ctx.state.write().await;
+        let applied = state.apply_remote_entries(vec![(entry, tmp)])?;
+        if applied.is_empty() {
+            return Ok(());
+        }
+        changes.extend(applied);
+        state.require_full_scan();
+    }
+    changes.extend(scan_paths(ctx.state, Vec::new()).await?);
+    Ok(())
+}
+
 async fn reconcile_entries(
     ctx: &mut ReconcileContext<'_>,
     prefix: &str,
@@ -384,16 +464,29 @@ async fn reconcile_entries(
                 hex(entry_hash(remote_entry))
             )));
         }
+        to_apply.push(remote_entry.clone());
+    }
+
+    if let Some(i) = to_apply
+        .iter()
+        .position(|entry| entry.path == crate::ignore::IGNORE_FILE_NAME)
+        && ctx.state.read().await.should_accept_remote(&to_apply[i])
+    {
+        apply_ignore_file(ctx, to_apply.remove(i), changes).await?;
+    }
+    {
         let state = ctx.state.read().await;
-        if !state.should_accept_remote(remote_entry) {
-            if state.is_stale_restore(remote_entry) {
+        to_apply.retain(|entry| {
+            if state.should_accept_remote(entry) {
+                return true;
+            }
+            if state.is_stale_restore(entry) {
                 ctx.incomplete.get_or_insert_with(|| io::Error::other(format!(
-                    "peer {} offered stale path {path:?} after deletion GC, isolate and reseed the stale replica", ctx.peer
+                    "peer {} offered stale path {:?} after deletion GC, isolate and reseed the stale replica", ctx.peer, entry.path
                 )));
             }
-            continue;
-        }
-        to_apply.push(remote_entry.clone());
+            false
+        });
     }
 
     // Phase 2: apply non-file entries immediately; download file entries in parallel.
@@ -423,7 +516,10 @@ async fn reconcile_entries(
                     expected_size,
                     &entry,
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    io::Error::new(err.kind(), format!("download {:?}: {err}", entry.path))
+                })?;
                 Ok((entry, tmp_path))
             });
         } else {
@@ -440,15 +536,17 @@ async fn reconcile_entries(
 
     // Phase 3: collect file entries as their downloads complete, then apply
     // them in one batch (one tree update and one index save per node).
-    // On an error, dropping `file_batch` and `join_set` (which aborts the
-    // remaining downloads) deletes every received but uninstalled file.
+    // An unavailable object leaves the pull incomplete. Finish independent
+    // downloads in this directory and in the rest of the Merkle walk.
     let mut file_batch: Vec<(crate::state::Entry, RecvTmp)> = Vec::new();
     while let Some(result) = join_set.join_next().await {
-        let (entry, tmp_path) = result.map_err(io::Error::other)??;
-        let Some(tmp_path) = tmp_path else {
-            continue;
-        };
-        file_batch.push((entry, tmp_path));
+        match result.map_err(io::Error::other)? {
+            Ok((entry, Some(tmp))) => file_batch.push((entry, tmp)),
+            Ok((_, None)) => {}
+            Err(err) => {
+                ctx.incomplete.get_or_insert(err);
+            }
+        }
     }
     if !file_batch.is_empty() {
         let file_batch = file_batch
@@ -936,6 +1034,98 @@ mod tests {
         async fn rescan(&self) {
             self.state.write().await.rescan().unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ignore_change_preserves_remote_bytes_and_allows_a_clean_join_and_reinclude() {
+        use std::fs;
+        let a = TestNode::start(&[("private".into(), "original".into())]).await;
+        let b = TestNode::start(&[]).await;
+        let c = TestNode::start(&[]).await;
+        for other in [&b, &c] {
+            a.trust(other).await;
+            other.trust(&a).await;
+        }
+        let from_a = b.client_for(&a).await;
+        b.pull(&from_a, &a).await;
+        fs::write(a.root.join(".nolil"), "private\n").unwrap();
+        fs::remove_file(a.root.join("private")).unwrap();
+        fs::write(a.root.join("public"), "transfer me").unwrap();
+        a.rescan().await;
+        assert!(
+            !a.state
+                .read()
+                .await
+                .should_accept_remote(&b.state.read().await.entry("private").unwrap())
+        );
+        b.pull(&from_a, &a).await;
+        assert_eq!(b.read("private"), "original");
+        assert_eq!(b.read("public"), "transfer me");
+        c.pull(&c.client_for(&a).await, &a).await;
+        assert!(!c.root.join("private").exists());
+        assert_eq!(c.read("public"), "transfer me");
+        for node in [&a, &b, &c] {
+            assert_eq!(node.read(".nolil"), "private\n");
+            assert!(
+                !crate::state::load_stored_entries(&node.root)
+                    .unwrap()
+                    .contains_key("private")
+            );
+            assert_eq!(
+                node.state.read().await.root_hash(),
+                a.state.read().await.root_hash()
+            );
+        }
+        fs::remove_file(a.root.join(".nolil")).unwrap();
+        a.rescan().await;
+        b.pull(&from_a, &a).await;
+        a.pull(&a.client_for(&b).await, &b).await;
+        assert_eq!(a.read("private"), "original");
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unavailable_object_reports_incomplete_pull_but_keeps_independent_files() {
+        let a = TestNode::start(&[
+            ("absent".into(), "vanished".into()),
+            ("ready".into(), "ok".into()),
+            ("nested/also".into(), "ok too".into()),
+        ])
+        .await;
+        let b = TestNode::start(&[]).await;
+        a.trust(&b).await;
+        b.trust(&a).await;
+        std::fs::remove_file(a.root.join("absent")).unwrap();
+        let from_a = b.client_for(&a).await;
+        let error = reconcile_with_peer(
+            from_a.clone(),
+            Arc::clone(&b.state),
+            DownloadCoordinator::default(),
+            a.id,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("absent"), "{error}");
+        assert_eq!(b.read("ready"), "ok");
+        assert_eq!(b.read("nested/also"), "ok too");
+        assert!(!b.root.join("absent").exists());
+        assert_ne!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+        let stored = crate::state::load_stored_entries(&b.root).unwrap();
+        assert!(stored.contains_key("ready") && stored.contains_key("nested/also"));
+        assert!(!stored.contains_key("absent"));
+        std::fs::write(a.root.join("absent"), "vanished").unwrap();
+        b.pull(&from_a, &a).await;
+        assert_eq!(b.read("absent"), "vanished");
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

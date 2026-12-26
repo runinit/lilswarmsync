@@ -147,11 +147,18 @@ Swarm, root-to-root ownership and power cuts.
   unrelated paths, higher recreations, watermark merge, legacy migration
   and corrupt state. History covers only deletions collected locally
   after upgrade. See the README before restoring any volume.
-- [ ] **F3 · P1 · Reconcile newly ignored files.** A missing, previously
+- [x] **F3 · P1 · Reconcile newly ignored files.** A missing, previously
   indexed ignored file blocked an unrelated file on a new replica.
   Separate local exclusions from transferable live state. Preserve
   existing remote data, make independent transfers progress, report
   incomplete convergence and test joins and rule changes.
+
+  The receiver installs a winning `.nolil` and completes a gated scan
+  before filtering siblings. Scans remove excluded paths from the index
+  and object map without sending deletes. A three-node test checks the
+  existing copy, clean join, persisted exclusions and re-inclusion.
+  A separate missing-object test checks partial progress in two
+  directories, a named pull error and convergence after repair.
 - [ ] **F4 · P2 · Align scan, watch and receive rules.** A Unix name with
   a backslash was advertised but rejected silently. The README example
   for `build/` and `!build/keep.txt` lost the exception during traversal.

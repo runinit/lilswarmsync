@@ -771,43 +771,13 @@ pub async fn apply_filesystem_paths(
     } else {
         "event-paths"
     };
-    // Scanning stats, hashes, and sleeps waiting for unstable files; run it
-    // on the blocking pool so a slow file cannot stall the async workers
-    // serving RPCs and announcements.
-    let (job, recovering) = {
-        let mut state = state.write().await;
-        let recovering = !state.is_ready();
-        (state.take_scan_job(), recovering)
+    let (before_state, before_live, recovering) = {
+        let state = state.read().await;
+        (state.root_hash(), state.live_root_hash(), !state.is_ready())
     };
-    let observed = tokio::task::spawn_blocking(move || {
-        let mut job = job;
-        let observation = if paths.is_empty() {
-            job.observe_full()
-        } else {
-            job.observe_paths(paths)
-        };
-        (job, observation)
-    })
-    .await;
-    let (job, observation) = match observed {
-        Ok(result) => result,
-        Err(err) => {
-            state.write().await.require_full_scan();
-            return Err(io::Error::other(err));
-        }
-    };
+    let changes = sync::scan_paths(state, paths).await?;
     let (snapshot, changes_count, hint) = {
-        let mut state = state.write().await;
-        let observation = match observation {
-            Ok(observation) => observation,
-            Err(err) => {
-                state.abort_scan(job);
-                return Err(err);
-            }
-        };
-        let before_state = state.root_hash();
-        let before_live = state.live_root_hash();
-        let changes = state.finish_scan(job, observation)?;
+        let state = state.read().await;
         let snapshot = StateSnapshot::from_state(&state);
         let hint = if changes.is_empty() {
             None

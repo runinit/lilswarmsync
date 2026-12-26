@@ -342,8 +342,15 @@ Supported syntax (gitignore-like):
 - leading `/` anchors to the root
 - trailing `/` matches directories only
 
-When `.nolil` changes, `lilswarmsync` rescans the folder. Newly ignored paths stop
-being tracked locally; they are **not** deleted on remote peers.
+The root `.nolil` file syncs. A receiver applies an updated rule file and
+rescans before accepting the other entries. Ignoring a path withdraws it
+from the index and new transfers without deleting existing copies. Each
+replica keeps its own excluded bytes. Removing a rule reindexes any copies
+still on disk as local edits, so review differing copies before doing so.
+
+If an advertised file disappears during a pull, the sync error names the
+path. Other verified files can still arrive. The replicas have not
+converged until the missing path is repaired or withdrawn and roots agree.
 
 ## Notes
 

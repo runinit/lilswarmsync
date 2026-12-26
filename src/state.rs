@@ -134,6 +134,7 @@ pub struct FolderState {
     origin: String,
     lamport: u64,
     gc: GcState,
+    ignore_patterns: Vec<crate::ignore::IgnorePattern>,
     entries: BTreeMap<String, Entry>,
     /// Content hash -> paths of live file entries with that content, so
     /// `GetObject` does not scan the whole index per request.
@@ -217,6 +218,7 @@ impl FolderState {
             origin,
             lamport: saved_lamport.max(max_entry_lamport).max(watermark),
             gc,
+            ignore_patterns: Vec::new(),
             objects: HashMap::new(),
             entries: saved_entries,
             tree: TreeSnapshot::empty(),
@@ -356,7 +358,9 @@ impl FolderState {
     }
 
     pub fn should_accept_remote(&self, remote: &Entry) -> bool {
-        if validate_remote_path(&remote.path).is_err() {
+        if validate_remote_path(&remote.path).is_err()
+            || should_ignore(&remote.path, &self.ignore_patterns)
+        {
             return false;
         }
         if self.gc.covers_live(remote)
@@ -809,6 +813,7 @@ impl FolderState {
         }
     }
 
+    #[cfg(test)]
     pub fn apply_paths(&mut self, abs_paths: Vec<PathBuf>) -> io::Result<Vec<Change>> {
         let mut job = self.take_scan_job();
         match job.observe_paths(abs_paths) {
@@ -863,6 +868,7 @@ impl FolderState {
                 if let Some(path) = live.unstable.first() {
                     return Err(unstable_path(path));
                 }
+                self.ignore_patterns = live.ignore_patterns;
                 let mut seen = BTreeSet::new();
                 for (path, live_entry) in live.entries {
                     seen.insert(path.clone());
@@ -870,7 +876,14 @@ impl FolderState {
                 }
                 let old_paths: Vec<String> = self.entries.keys().cloned().collect();
                 for path in old_paths {
-                    if seen.contains(&path) || should_ignore(&path, &live.ignore_patterns) {
+                    if seen.contains(&path) {
+                        continue;
+                    }
+                    if should_ignore(&path, &self.ignore_patterns) {
+                        // Exclusion withdraws the object and its advertisement
+                        // without sending a delete or touching local bytes.
+                        self.remove_entry(&path);
+                        self.pending.index = true;
                         continue;
                     }
                     let Some(old) = self.entries.get(&path).cloned() else {
@@ -2440,7 +2453,7 @@ mod tests {
     }
 
     #[test]
-    fn newly_ignored_path_stays_in_state() {
+    fn newly_ignored_path_leaves_the_index_but_remains_on_disk() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("keep.txt"), "keep").unwrap();
 
@@ -2451,8 +2464,19 @@ mod tests {
         let changes = state.rescan().unwrap();
 
         assert!(changes.iter().any(|c| c.path == ".nolil"));
-        let entry = state.entries.get("keep.txt").unwrap();
-        assert_eq!(entry.kind, EntryKind::File);
+        assert!(!changes.iter().any(|c| c.path == "keep.txt"));
+        assert!(
+            !load_stored_entries(tmp.path())
+                .unwrap()
+                .contains_key("keep.txt")
+        );
+        assert!(
+            state
+                .object_file(*blake3::hash(b"keep").as_bytes())
+                .is_none()
+        );
+        assert_eq!(fs::read(tmp.path().join("keep.txt")).unwrap(), b"keep");
+        assert!(!state.should_accept_remote(&remote_entry("keep.txt", EntryKind::Tombstone, 100)));
     }
 
     #[test]
@@ -2798,7 +2822,8 @@ mod tests {
         let changes = state.apply_paths(vec![nolil]).unwrap();
 
         assert!(changes.iter().any(|c| c.path == ".nolil"));
-        assert_eq!(state.entries.get("keep.txt").unwrap().kind, EntryKind::File);
+        assert!(!state.entries.contains_key("keep.txt"));
+        assert_eq!(fs::read(tmp.path().join("keep.txt")).unwrap(), b"keep");
     }
 
     #[test]
