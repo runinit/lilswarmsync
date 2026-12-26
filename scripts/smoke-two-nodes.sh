@@ -5,31 +5,40 @@
 #   cargo build && scripts/smoke-two-nodes.sh [path/to/lilswarmsync]
 #
 # Uses ports 17441/17442 and a short work dir (Unix socket paths must stay
-# under ~108 bytes). Exits non-zero on the first failed check.
+# under ~108 bytes). SMOKE_DIR selects a parent for a fresh directory.
+# Exits non-zero on the first failed check.
 set -euo pipefail
 
 BIN=${1:-$(dirname "$0")/../target/debug/lilswarmsync}
 BIN=$(realpath "$BIN")
-W=${SMOKE_DIR:-/tmp/lss-smoke}
+parent=${SMOKE_DIR:-/tmp}
+mkdir -p -- "$parent"
+W=$(mktemp -d -- "$parent/lss-smoke.XXXXXXXX")
+echo "Test directory retained at $W"
+unset LILSWARMSYNC_SEEDS
 PORT_A=17441
 PORT_B=17442
 export RUST_LOG=${RUST_LOG:-info}
 
-rm -rf "$W"
 mkdir -p "$W/A" "$W/B"
 "$BIN" keygen >"$W/key"
 PA=
 PB=
+WAITER=
 cleanup() {
-    kill $PA $PB 2>/dev/null || true
+    kill $PA $PB $WAITER 2>/dev/null || true
     wait 2>/dev/null || true
 }
 trap cleanup EXIT
 
 fail() {
     echo "FAIL: $*" >&2
-    echo "--- a.log" >&2; tail -20 "$W/a.log" >&2
-    echo "--- b.log" >&2; tail -20 "$W/b.log" >&2
+    for log in "$W/a.log" "$W/b.log"; do
+        if [ -f "$log" ]; then
+            echo "--- $log" >&2
+            tail -20 "$log" >&2
+        fi
+    done
     exit 1
 }
 pass() { echo "ok   $*"; }
@@ -46,6 +55,7 @@ start_b() {
 }
 wait_for_socket() {
     for _ in $(seq 50); do
+        kill -0 "$2" 2>/dev/null || fail "daemon exited during startup in $1"
         [ -S "$1/.lil/control.sock" ] && return 0
         sleep 0.1
     done
@@ -54,7 +64,7 @@ wait_for_socket() {
 
 # A alone: barriers wait for a peer instead of passing vacuously.
 start_a
-wait_for_socket "$W/A"
+wait_for_socket "$W/A" "$PA"
 "$BIN" ping "$W/A" >/dev/null || fail "ping"
 pass "ping answers"
 if "$BIN" wait "$W/A" --timeout-secs 1 >"$W/out" 2>&1; then
@@ -69,7 +79,9 @@ pass "wait --peers 0 succeeds alone"
 "$BIN" wait "$W/A" --peers 1 --timeout-secs 40 >"$W/out" 2>&1 &
 WAITER=$!
 start_b
+wait_for_socket "$W/B" "$PB"
 wait "$WAITER" || fail "wait for a joining peer: $(cat "$W/out")"
+WAITER=
 pass "wait --peers 1 succeeds once B joins"
 
 # Full transfer, then a delta, with the origin's mtime.
@@ -110,25 +122,29 @@ leftover=$(find "$W/A/.lil" "$W/B/.lil" -name 'recv-*' | wc -l)
 pass "no recv-* files left"
 
 # A restarted node catches up through wait.
-kill $PB
-wait $PB 2>/dev/null || true
+kill "$PB"
+wait "$PB" 2>/dev/null || true
+PB=
 echo while-down >"$W/A/while-down.txt"
 # Index it on A deterministically; B must then pull it on startup
 # (its post-scan peer probe), not merely match A's pre-write root.
 "$BIN" rescan "$W/A" >/dev/null || fail "rescan A"
 start_b
-wait_for_socket "$W/B"
+wait_for_socket "$W/B" "$PB"
 "$BIN" wait "$W/B" --peers 1 --timeout-secs 20 >/dev/null || fail "wait after restart"
-[ -f "$W/B/while-down.txt" ] || fail "while-down.txt missing on B"
+cmp "$W/A/while-down.txt" "$W/B/while-down.txt" || fail "restart content mismatch"
 pass "restarted node catches up"
 
 # A removed node stays removed although it still holds the key.
 B_ID=$("$BIN" peers "$W/A" | awk '!/self/ {print $2}')
-kill $PB
-wait $PB 2>/dev/null || true
+kill "$PB"
+wait "$PB" 2>/dev/null || true
+PB=
 "$BIN" remove "$W/A" "$B_ID" >/dev/null
 start_b
+wait_for_socket "$W/B" "$PB"
 sleep 40
+"$BIN" ping "$W/B" >/dev/null || fail "removed node exited"
 "$BIN" peers "$W/A" | grep "$B_ID" | grep -q Removed || fail "removed peer came back: $("$BIN" peers "$W/A")"
 pass "removed node stays removed after a 40s seed round"
 

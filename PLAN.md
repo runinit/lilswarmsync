@@ -170,9 +170,15 @@ observed on disposable local nodes unless marked as inspection.
 
 ## I — Evidence and release gates
 
-- [ ] **I1.** Give both scripts private temporary subdirectories. Never
+- [x] **I1.** Give both scripts private temporary subdirectories. Never
   remove caller-selected directories. Bound startup, check child liveness,
   fail on byte or manifest mismatch and exercise daemon fault checks in CI.
+  Each script now prints and retains a private run directory. Parent
+  sentinel files survived failed launches and successful runs. Local
+  smoke passed 11 checks. A debug benchmark with 127 small files and
+  8 MiB of random data matched both manifests and the final delta. A
+  deliberately altered small file made a separate run fail. CI runs
+  the fault suite on Linux and the smoke test on manual dispatch.
 - [ ] **I2.** Profile unique and duplicate small files and non-repeating
   large data with repeated warm, incremental, initial sync and 256 MiB
   and 2 GiB delta runs. Separate CPU, disk, lock and network costs.

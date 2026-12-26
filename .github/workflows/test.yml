@@ -29,6 +29,10 @@ jobs:
           cargo build --locked
           python3 scripts/test-integrity.py
 
+      - name: Two-node smoke test
+        if: github.event_name == 'workflow_dispatch'
+        run: bash scripts/smoke-two-nodes.sh
+
   audit:
     runs-on: ubuntu-latest
     steps:
