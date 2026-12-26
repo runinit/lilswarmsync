@@ -134,11 +134,19 @@ Swarm, root-to-root ownership and power cuts.
   deletions use the parent's version until explicit child records arrive.
   A loopback RPC test covers all six combinations and checks the saved
   bytes, parent kind and persisted v4 deletion after rescanning both nodes.
-- [ ] **F2 · P1 · Prevent stale snapshot resurrection.** Restoring an
+- [x] **F2 · P1 · Prevent stale snapshot resurrection.** Restoring an
   acknowledged peer's pre-delete state after GC brought a v1 file back.
   Document clean reseeding and quarantine stale restores. Design path-level
   delete history or an enforced rejoin checkpoint. Reject stale live
   versions while permitting unrelated older files from the same origin.
+
+  The atomic GC record now retains a local version per deleted path.
+  A two-node rollback test restores the original identity, bytes, clock
+  and index after both replicas collect a deletion. The current node
+  rejects v1 after restart and reports the need to reseed. Controls cover
+  unrelated paths, higher recreations, watermark merge, legacy migration
+  and corrupt state. History covers only deletions collected locally
+  after upgrade. See the README before restoring any volume.
 - [ ] **F3 · P1 · Reconcile newly ignored files.** A missing, previously
   indexed ignored file blocked an unrelated file on a new replica.
   Separate local exclusions from transferable live state. Preserve

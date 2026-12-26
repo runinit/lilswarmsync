@@ -225,7 +225,8 @@ pub async fn reconcile_with_advertised_root(
     }
 
     let hinted_nodes = remote.hint.map(HintedNodes::from).unwrap_or_default();
-    let ctx = ReconcileContext {
+    let mut ctx = ReconcileContext {
+        incomplete: None,
         rpc: &rpc,
         state: &state,
         peer,
@@ -235,7 +236,7 @@ pub async fn reconcile_with_advertised_root(
     let mut changes = Vec::new();
     let mut stack = vec![("".to_string(), remote.state_root)];
     while let Some((prefix, remote_hash)) = stack.pop() {
-        reconcile_node(&ctx, &prefix, remote_hash, &mut changes, &mut stack).await?;
+        reconcile_node(&mut ctx, &prefix, remote_hash, &mut changes, &mut stack).await?;
     }
 
     // Post-reconciliation sweep: for every tombstone we accepted, re-run
@@ -255,10 +256,14 @@ pub async fn reconcile_with_advertised_root(
         changes.extend(state.write().await.apply_paths(tombstoned)?);
     }
 
-    Ok(changes)
+    match ctx.incomplete {
+        Some(err) => Err(err),
+        None => Ok(changes),
+    }
 }
 
 struct ReconcileContext<'a> {
+    incomplete: Option<io::Error>,
     rpc: &'a RpcClient,
     state: &'a Arc<RwLock<FolderState>>,
     peer: NodeId,
@@ -267,7 +272,7 @@ struct ReconcileContext<'a> {
 }
 
 async fn reconcile_node(
-    ctx: &ReconcileContext<'_>,
+    ctx: &mut ReconcileContext<'_>,
     prefix: &str,
     expected_remote_hash: [u8; 32],
     changes: &mut Vec<Change>,
@@ -343,7 +348,7 @@ impl From<TreeHint> for HintedNodes {
 }
 
 async fn reconcile_entries(
-    ctx: &ReconcileContext<'_>,
+    ctx: &mut ReconcileContext<'_>,
     prefix: &str,
     local_node: Option<&TreeNode>,
     remote_node: &TreeNode,
@@ -379,7 +384,13 @@ async fn reconcile_entries(
                 hex(entry_hash(remote_entry))
             )));
         }
-        if !ctx.state.read().await.should_accept_remote(remote_entry) {
+        let state = ctx.state.read().await;
+        if !state.should_accept_remote(remote_entry) {
+            if state.is_stale_restore(remote_entry) {
+                ctx.incomplete.get_or_insert_with(|| io::Error::other(format!(
+                    "peer {} offered stale path {path:?} after deletion GC, isolate and reseed the stale replica", ctx.peer
+                )));
+            }
             continue;
         }
         to_apply.push(remote_entry.clone());
@@ -925,6 +936,71 @@ mod tests {
         async fn rescan(&self) {
             self.state.write().await.rescan().unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_delete_snapshot_cannot_restore_a_collected_file() {
+        use std::fs;
+        let a = TestNode::start(&[("file".into(), "v1".into())]).await;
+        let b = TestNode::start(&[]).await;
+        a.trust(&b).await;
+        b.trust(&a).await;
+        let from_a = b.client_for(&a).await;
+        let from_b = a.client_for(&b).await;
+        b.pull(&from_a, &a).await;
+        let saved = b.root.join(".lil");
+        let index = fs::read(saved.join("entries.bin")).unwrap();
+        let clock = fs::read(saved.join("lamport")).unwrap();
+        fs::remove_file(a.root.join("file")).unwrap();
+        a.rescan().await;
+        b.pull(&from_a, &a).await;
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+        for node in [&a, &b] {
+            assert_eq!(
+                node.state
+                    .write()
+                    .await
+                    .gc_tombstones_for_converged_root()
+                    .unwrap(),
+                1
+            );
+            assert!(!node.root.join("file").exists());
+        }
+        // Restore the same identity, clock, indexed bytes and pre-GC history.
+        fs::write(saved.join("entries.bin"), index).unwrap();
+        fs::write(saved.join("lamport"), clock).unwrap();
+        fs::remove_file(saved.join("gc-watermark.bin")).unwrap();
+        fs::write(b.root.join("file"), "v1").unwrap();
+        for node in [&a, &b] {
+            *node.state.write().await =
+                FolderState::new(node.root.clone(), node.id.to_string()).unwrap();
+        }
+        assert_eq!(
+            b.state.read().await.entry("file").unwrap().version.lamport,
+            1
+        );
+        let error = reconcile_with_peer(
+            from_b,
+            Arc::clone(&a.state),
+            DownloadCoordinator::default(),
+            b.id,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("reseed"));
+        assert!(!a.root.join("file").exists());
+        assert!(
+            !crate::state::load_stored_entries(&a.root)
+                .unwrap()
+                .contains_key("file")
+        );
+        assert_ne!(
+            a.state.read().await.live_root_hash(),
+            b.state.read().await.live_root_hash()
+        );
     }
 
     #[cfg(unix)]

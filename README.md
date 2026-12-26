@@ -305,6 +305,24 @@ routed network — no multicast/mDNS required. If every peer changes all of its
 addresses while the group is fully offline, they can no longer find each
 other; issue a fresh invite from one node to re-bootstrap.
 
+## Recovering a stale replica
+
+Keep a restored snapshot **offline**. Stop the writer and the stale
+daemon. If a pull reports a stale path after garbage collection, isolate
+the named peer and keep its volume for inspection. On a current member,
+remove the stopped identity with `lilswarmsync remove <folder> <old-id>`.
+Rejoin from an empty volume with a fresh identity and a current invite.
+Never copy the old `.lil/` or data tree into the new volume. Compare the
+files, permissions and application checkpoint against a trusted replica
+before allowing writes. Recover any extra edits separately after review.
+
+Each upgraded node remembers the paths it garbage-collects and refuses
+older live versions there. This local history grows with distinct deleted
+paths. It cannot cover earlier collections, newly joined nodes that missed
+those deletions, a rollback of the whole group or restored bytes indexed
+as new edits. Upgrade the group together. After the next GC write the
+older binary cannot read the upgraded watermark file.
+
 ## Ignore Rules
 
 Create `.nolil` inside the synced folder to exclude paths:

@@ -278,15 +278,28 @@ every 2 s, so a `remove` takes effect (and is broadcast) without a restart.
 
 ## Tombstone Garbage Collection
 
-Deletes are retained as tombstones until active peers have reported matching
-roots for the deletion. Each node also persists a GC watermark in
-`.lil/gc-watermark.bin` to reject tombstones already collected. The
-watermark applies only to tombstones. A stale snapshot containing a live
-file can still resurrect a deletion. Isolate stale backups and reseed
-from current replicas into an empty volume with a fresh identity.
+After active peers report matching state roots, GC removes tombstones
+from the index and Merkle trees. Before the smaller index is published,
+one atomic write to `.lil/gc-watermark.bin` records both the per-origin
+watermark and the highest collected version for each deleted path.
+A peer watermark also records the local tombstones it causes to be pruned.
+An interrupted prune can finish on restart. A corrupt record or a local
+live index older than retained deletion history prevents startup.
 
-When active peers converge on the same root, tombstones covered by the
-converged watermark can be pruned and the new state is announced.
+Only the watermark travels in SyncState. It suppresses replayed tombstones.
+For a live entry the receiver compares its version against the deletion of
+that path and its ancestors. An equal or older version cannot restore the
+path. A current replica reports an incomplete pull when a peer offers such
+a missing path. Other paths from that origin can still sync, and a higher
+version can recreate the path. The local clock advances past observed GC
+watermarks.
+
+The history grows with distinct collected paths. The versioned file reads
+legacy watermark-only state and upgrades on the next GC write. Old binaries
+cannot read the upgraded file. There is no retroactive history for earlier
+collections or for a fresh node that never saw the tombstones. This cannot
+identify a rollback of every replica, or old data re-indexed as a new edit.
+Follow the clean reseed procedure in the README for any suspected rollback.
 
 ## State Files
 
@@ -303,7 +316,7 @@ All state lives in `<sync-folder>/.lil/`:
 | `entries.bin` | persisted replicated entry index |
 | `lamport` | persisted Lamport clock |
 | `scan-cache-v3.bin` | optional local hashes bound to verified file metadata |
-| `gc-watermark.bin` | persisted tombstone GC watermark |
+| `gc-watermark.bin` | per-origin GC watermark and local deletion versions by path |
 | `status.json` | live daemon snapshot for `lilswarmsync status`: current sync, each peer's last announced root and Lamport, last contact and last sync outcome; rewritten on change (checked every second), removed on shutdown, and ignored unless its writer pid is running |
 
 ### `peers.json` Schema

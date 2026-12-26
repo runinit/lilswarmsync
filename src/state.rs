@@ -97,6 +97,35 @@ struct PendingWrites {
     watermark: bool,
 }
 
+// Keep the path evidence and the watermark in one atomic write. Older
+// watermark-only files migrate on the next GC. Never infer deleted paths
+// from an origin's maximum clock.
+const GC_MAGIC: &[u8] = b"LILGC2\0";
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct GcState {
+    watermark: GcWatermark,
+    deleted: BTreeMap<String, Version>,
+}
+
+impl GcState {
+    fn covers_live(&self, entry: &Entry) -> bool {
+        if entry.kind == EntryKind::Tombstone || self.deleted.is_empty() {
+            return false;
+        }
+        let mut path = entry.path.as_str();
+        loop {
+            if self.deleted.get(path).is_some_and(|v| &entry.version <= v) {
+                return true;
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return false;
+            };
+            path = parent;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FolderState {
     scan_status: ScanStatus,
@@ -104,7 +133,7 @@ pub struct FolderState {
     root: PathBuf,
     origin: String,
     lamport: u64,
-    gc_watermark: GcWatermark,
+    gc: GcState,
     entries: BTreeMap<String, Entry>,
     /// Content hash -> paths of live file entries with that content, so
     /// `GetObject` does not scan the whole index per request.
@@ -161,29 +190,33 @@ impl FolderState {
         fs::create_dir_all(&state_dir)?;
         cleanup_recv_files(&state_dir);
         let saved_lamport = load_saved_lamport(&state_dir)?;
-        let gc_watermark = load_gc_watermark(&state_dir)?;
+        let gc = load_gc_state(&state_dir)?;
         let saved_entries = load_saved_entries(&state_dir)?;
-        // The clock is persisted separately from the entries; if its file
-        // lags or is lost, trusting it would issue versions below ones
-        // peers already hold, silently blocking local changes. Never start
-        // below the highest version present in the loaded index, nor below
-        // this node's own GC watermark: a new tombstone at or under the
-        // watermark is instantly pruned locally and rejected by peers, so
-        // the deletion silently never propagates.
+        if let Some(entry) = saved_entries.values().find(|e| gc.covers_live(e)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "stale index for {:?} predates recorded deletion, isolate and reseed this replica",
+                    entry.path
+                ),
+            ));
+        }
+        // Even when the separate clock lags, a legitimate local re-creation
+        // must advance beyond all observed deletion versions.
         let max_entry_lamport = saved_entries
             .values()
             .map(|entry| entry.version.lamport)
             .max()
             .unwrap_or(0);
-        let own_watermark = gc_watermark.get(&origin).copied().unwrap_or(0);
+        let watermark = gc.watermark.values().copied().max().unwrap_or(0);
         let scan_cache = crate::scan::ScanCache::load(&state_dir);
         let mut state = Self {
             scan_status: ScanStatus::NeedsFull,
             pending: PendingWrites::default(),
             root,
             origin,
-            lamport: saved_lamport.max(max_entry_lamport).max(own_watermark),
-            gc_watermark,
+            lamport: saved_lamport.max(max_entry_lamport).max(watermark),
+            gc,
             objects: HashMap::new(),
             entries: saved_entries,
             tree: TreeSnapshot::empty(),
@@ -257,7 +290,7 @@ impl FolderState {
     }
 
     pub fn gc_watermark(&self) -> &GcWatermark {
-        &self.gc_watermark
+        &self.gc.watermark
     }
 
     pub fn node(&self, prefix: &str) -> Option<TreeNode> {
@@ -318,16 +351,17 @@ impl FolderState {
         }
     }
 
+    pub(crate) fn is_stale_restore(&self, remote: &Entry) -> bool {
+        !self.entries.contains_key(&remote.path) && self.gc.covers_live(remote)
+    }
+
     pub fn should_accept_remote(&self, remote: &Entry) -> bool {
         if validate_remote_path(&remote.path).is_err() {
             return false;
         }
-        // The GC watermark prevents re-applying tombstones that have already been
-        // cleaned up. It is intentionally not applied to live entries: the
-        // per-origin max-lamport watermark is too broad and would incorrectly
-        // block legitimate live files from the same origin that predate the
-        // watermark. For the trusted-peer model lil targets, this is acceptable.
-        if remote.kind == EntryKind::Tombstone && self.is_version_gced(&remote.version) {
+        if self.gc.covers_live(remote)
+            || (remote.kind == EntryKind::Tombstone && self.is_version_gced(&remote.version))
+        {
             return false;
         }
         // Require a winning directory before restoring any children below
@@ -996,8 +1030,8 @@ impl FolderState {
         // Write the watermark before removing its tombstones from the
         // stored index. Startup can finish pruning after an interruption.
         if self.pending.watermark {
-            let bytes = bincode::serialize(&self.gc_watermark).map_err(io::Error::other)?;
-            save("gc-watermark.bin", &bytes)?;
+            let body = bincode::serialize(&self.gc).map_err(io::Error::other)?;
+            save("gc-watermark.bin", &[GC_MAGIC, &body[..]].concat())?;
         }
         save("lamport", &self.lamport.to_le_bytes())?;
         if self.pending.index {
@@ -1011,7 +1045,7 @@ impl FolderState {
     pub fn merge_gc_watermark(&mut self, incoming: &GcWatermark) -> io::Result<(bool, usize)> {
         let mut changed = false;
         for (origin, lamport) in incoming {
-            let local = self.gc_watermark.entry(origin.clone()).or_insert(0);
+            let local = self.gc.watermark.entry(origin.clone()).or_insert(0);
             if *lamport > *local {
                 *local = *lamport;
                 changed = true;
@@ -1019,13 +1053,9 @@ impl FolderState {
         }
         if changed {
             self.pending.watermark = true;
-            // A merged watermark may cover this node's own origin at or
-            // above the current clock (e.g. after the clock file lagged the
-            // watermark file). Versions issued at or under the own-origin
-            // watermark are dead on arrival — pruned locally and rejected
-            // by peers — so jump the clock past it.
-            let own_watermark = self.gc_watermark.get(&self.origin).copied().unwrap_or(0);
-            self.lamport = self.lamport.max(own_watermark);
+            self.lamport = self
+                .lamport
+                .max(incoming.values().copied().max().unwrap_or(0));
         }
         let pruned = self.prune_tombstones_covered_by_watermark();
         if pruned > 0 {
@@ -1052,7 +1082,8 @@ impl FolderState {
     }
 
     fn is_version_gced(&self, version: &Version) -> bool {
-        self.gc_watermark
+        self.gc
+            .watermark
             .get(&version.origin)
             .is_some_and(|lamport| version.lamport <= *lamport)
     }
@@ -1066,8 +1097,12 @@ impl FolderState {
             .collect();
         let count = to_remove.len();
         if count > 0 {
+            self.pending.watermark = true;
             for key in &to_remove {
-                self.remove_entry(key);
+                let entry = self.remove_entry(key).expect("selected indexed tombstone");
+                if self.gc.deleted.get(key).is_none_or(|v| v < &entry.version) {
+                    self.gc.deleted.insert(entry.path, entry.version);
+                }
             }
             self.tree = derive_tree(&self.entries);
             self.live_tree = derive_live_tree(&self.entries);
@@ -1483,17 +1518,26 @@ fn load_saved_lamport(state_dir: &Path) -> io::Result<u64> {
     }
 }
 
-fn load_gc_watermark(state_dir: &Path) -> io::Result<GcWatermark> {
-    match fs::read(state_dir.join("gc-watermark.bin")) {
-        Ok(bytes) => bincode::deserialize(&bytes).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("corrupt GC watermark: {err}"),
-            )
-        }),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(GcWatermark::new()),
-        Err(err) => Err(err),
+fn load_gc_state(state_dir: &Path) -> io::Result<GcState> {
+    let bytes = match fs::read(state_dir.join("gc-watermark.bin")) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(GcState::default()),
+        Err(err) => return Err(err),
+    };
+    if let Some(body) = bytes.strip_prefix(GC_MAGIC) {
+        bincode::deserialize(body)
+    } else {
+        bincode::deserialize(&bytes).map(|watermark| GcState {
+            watermark,
+            ..GcState::default()
+        })
     }
+    .map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt GC watermark: {err}"),
+        )
+    })
 }
 
 fn remove_path_if_exists(path: &Path) -> io::Result<()> {
@@ -2854,6 +2898,65 @@ mod tests {
         let state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
         assert!(state.entry("a.txt").is_none());
         assert!(!state.should_accept_remote(&tombstone));
+    }
+
+    #[test]
+    fn gc_history_is_path_specific_and_survives_watermark_merge_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        let mut state = FolderState::new(root.clone(), "node-a".into()).unwrap();
+        let deleted = remote_entry("gone", EntryKind::Tombstone, 10);
+        state.apply_remote_entry(deleted.clone(), None).unwrap();
+        let watermark = GcWatermark::from([("node-b".into(), 10)]);
+        assert_eq!(state.merge_gc_watermark(&watermark).unwrap(), (true, 1));
+        drop(state);
+        let mut state = FolderState::new(root.clone(), "node-a".into()).unwrap();
+        for path in ["gone", "gone/sub/old"] {
+            for v in [1, 10] {
+                let (entry, tmp_file) = remote_file(&state, path, b"stale", v);
+                assert!(
+                    state
+                        .apply_remote_entry(entry, Some(&tmp_file))
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(!tmp_file.exists());
+                assert!(!root.join(path).exists());
+            }
+        }
+        for (path, version) in [("gone-other", 1), ("gone", 11)] {
+            let (entry, tmp_file) = remote_file(&state, path, b"live", version);
+            state
+                .apply_remote_entry(entry.clone(), Some(&tmp_file))
+                .unwrap();
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"live");
+            assert_eq!(load_stored_entries(&root).unwrap()[path], entry);
+        }
+    }
+
+    #[test]
+    fn legacy_gc_migrates_without_fabricating_history_and_corruption_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        fs::create_dir(root.join(STATE_DIR)).unwrap();
+        let path = root.join(STATE_DIR).join("gc-watermark.bin");
+        let watermark = GcWatermark::from([("node-b".into(), 10)]);
+        fs::write(&path, bincode::serialize(&watermark).unwrap()).unwrap();
+        let mut state = FolderState::new(root.clone(), "a".into()).unwrap();
+        assert_eq!(state.gc_watermark(), &watermark);
+        assert!(state.should_accept_remote(&remote_entry("old", EntryKind::Dir, 1)));
+        state
+            .apply_remote_entry(remote_entry("gone", EntryKind::Tombstone, 11), None)
+            .unwrap();
+        state.gc_tombstones_for_converged_root().unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(GC_MAGIC));
+        fs::write(path, GC_MAGIC).unwrap();
+        assert_eq!(
+            FolderState::load_index(root, "a".into())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     fn remote_entry(path: &str, kind: EntryKind, lamport: u64) -> Entry {
