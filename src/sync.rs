@@ -250,11 +250,7 @@ pub async fn reconcile_with_advertised_root(
             .collect()
     };
     if !tombstoned.is_empty() {
-        let _ = state.write().await.apply_paths(tombstoned);
-    }
-
-    if !changes.is_empty() {
-        state.write().await.save_entries();
+        changes.extend(state.write().await.apply_paths(tombstoned)?);
     }
 
     Ok(changes)

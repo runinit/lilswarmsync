@@ -66,7 +66,7 @@ observed on disposable local nodes unless marked as inspection.
   a scan error, and repair plus rescan converged on the offline edit.
   A unit test verifies that an intervening event requires a fresh scan.
   Upgrade every daemon before relying on these gates.
-- [ ] **E5 · P1 · Make persistence failures visible (B1/B4).** Blocking
+- [x] **E5 · P1 · Make persistence failures visible (B1/B4).** Blocking
   the receiver's index rename still let the source flush succeed. A
   subsequent unchanged scan never retried. Require a durable retry before
   acknowledging. Test index, clock and watermark failures and recovery.
@@ -75,6 +75,16 @@ observed on disposable local nodes unless marked as inspection.
   Check actual surviving parent directories, file and directory metadata,
   identity and state-file ordering. Exercise failed writes separately
   from process kills and real power loss.
+  Local Linux result, 2026-12-26. The obstructed index now prevented a
+  successful flush. An unchanged rescan after repair persisted the same
+  source version and a restart preserved it. Clock and GC write failures,
+  corrupt state and missing or replaced directories have targeted tests.
+  The required syncs now propagate errors on Unix. Power-cut behavior
+  remains a separate server gate in I4.
+- [ ] **E6 · Preserve progress while polling.** A follow-up under E4 with
+  512 different files and a 50 ms poll interval repeatedly interrupted
+  object transfers on the source. Preserve verified read access during
+  ordinary scans without making startup or failed state eligible.
 
 ## F — Convergence and recovery
 
@@ -143,7 +153,8 @@ observed on disposable local nodes unless marked as inspection.
   as active fetches. Test low free space, a failed object in a batch,
   cancellation and independent progress.
 - [ ] **H4 · Medium (D0/D2).** Both incremental trees regroup all entries,
-  the cache and index are whole snapshots and sync saves again. Measure
+  the cache and index are whole snapshots. E5 removed the duplicate save
+  at the end of reconciliation. Measure
   repeated single-file edits, bytes and fsyncs per batch. Remove redundant
   saves with crash tests. Keep the journal decision provisional. A
   single pair of full scans cannot isolate write cost or justify a

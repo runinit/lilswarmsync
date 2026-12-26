@@ -87,9 +87,19 @@ enum ScanStatus {
     Ready,
 }
 
+/// Keep required writes across errors. Roots stay private until the
+/// entire batch has reached disk, even if the next scan finds no edits.
+#[derive(Debug, Default)]
+struct PendingWrites {
+    dirs: BTreeSet<PathBuf>,
+    index: bool,
+    watermark: bool,
+}
+
 #[derive(Debug)]
 pub struct FolderState {
     scan_status: ScanStatus,
+    pending: PendingWrites,
     root: PathBuf,
     origin: String,
     lamport: u64,
@@ -149,8 +159,8 @@ impl FolderState {
         let state_dir = root.join(STATE_DIR);
         fs::create_dir_all(&state_dir)?;
         cleanup_recv_files(&state_dir);
-        let saved_lamport = load_saved_lamport(&state_dir);
-        let gc_watermark = load_gc_watermark(&state_dir);
+        let saved_lamport = load_saved_lamport(&state_dir)?;
+        let gc_watermark = load_gc_watermark(&state_dir)?;
         let saved_entries = load_saved_entries(&state_dir)?;
         // The clock is persisted separately from the entries; if its file
         // lags or is lost, trusting it would issue versions below ones
@@ -168,6 +178,7 @@ impl FolderState {
         let scan_cache = crate::scan::ScanCache::load(&state_dir);
         let mut state = Self {
             scan_status: ScanStatus::NeedsFull,
+            pending: PendingWrites::default(),
             root,
             origin,
             lamport: saved_lamport.max(max_entry_lamport).max(own_watermark),
@@ -180,7 +191,8 @@ impl FolderState {
         };
         state.rebuild_objects();
         if state.prune_tombstones_covered_by_watermark() > 0 {
-            state.save_entries();
+            state.pending.index = true;
+            state.persist_pending()?;
         }
         state.tree = derive_tree(&state.entries);
         state.live_tree = derive_live_tree(&state.entries);
@@ -200,15 +212,11 @@ impl FolderState {
             scan_start.elapsed().as_millis(),
             changes.len()
         );
-        if !changes.is_empty() {
-            state.save_entries();
-        }
-        state.save_lamport();
         Ok(state)
     }
 
     pub fn is_ready(&self) -> bool {
-        self.scan_status == ScanStatus::Ready
+        self.scan_status == ScanStatus::Ready && !self.pending.index && !self.pending.watermark
     }
 
     pub fn require_full_scan(&mut self) {
@@ -418,11 +426,17 @@ impl FolderState {
             // the disk back while the index keeps the new version, and
             // the restart rescan would mint that stale content as a
             // newer local version that then wins everywhere.
-            for dir in dirty_dirs(&self.root, &changed_paths) {
-                sync_dir(&dir);
+            self.pending.index = true;
+            self.pending
+                .dirs
+                .extend(dirty_dirs(&self.root, &changed_paths));
+            // Also flush the inode holding a directory's own mode and owner.
+            for change in &all_changes {
+                if change.new.kind == EntryKind::Dir {
+                    self.pending.dirs.insert(self.root.join(&change.path));
+                }
             }
-            self.save_lamport();
-            self.save_entries();
+            self.persist_pending()?;
         }
         match failure {
             Some(err) => Err(err),
@@ -510,13 +524,19 @@ impl FolderState {
 
     fn install_remote_file(&self, remote: &Entry, tmp_path: &Path) -> io::Result<()> {
         let dest = self.root.join(&remote.path);
-        // A synced regular file is replaced atomically by the rename.
-        self.clear_for_install(&remote.path, true)?;
+        // Retain a handle before chown or a restrictive mode can prevent
+        // reopening the file. Leave the old destination intact on failure.
+        let staged = fs::File::options().write(true).open(tmp_path)?;
         // Set times, owner and mode on the private temp file, before it
         // becomes visible; rename preserves all three. Mode goes last: the
         // mtime needs a writable file and a chown clears setuid bits.
-        apply_file_meta(tmp_path, &remote.meta)?;
+        if let Some(ms) = remote.meta.mtime_ms {
+            staged.set_modified(crate::entries::ms_system_time(ms))?;
+        }
+        apply_owner(tmp_path, remote.meta.owner);
         set_mode(tmp_path, sanitize_remote_mode(remote.mode))?;
+        staged.sync_all()?;
+        self.clear_for_install(&remote.path, true)?;
         fs::rename(tmp_path, &dest)?;
         Ok(())
     }
@@ -839,10 +859,8 @@ impl FolderState {
         // Persist every scan's changes: an unsaved local version could be
         // re-issued after a crash with the same (lamport, origin) but
         // different content, which peers would then never accept.
-        if !changes.is_empty() {
-            self.save_lamport();
-            self.save_entries();
-        }
+        self.pending.index |= !changes.is_empty();
+        self.persist_pending()?;
         // A later deferred event can invalidate an in-flight scan.
         if self.scan_status == ScanStatus::Scanning {
             self.scan_status = ScanStatus::Ready;
@@ -931,23 +949,33 @@ impl FolderState {
         }
     }
 
-    fn save_lamport(&self) {
-        let path = self.root.join(STATE_DIR).join("lamport");
-        if let Err(err) = write_atomic(&path, &self.lamport.to_le_bytes()) {
-            tracing::warn!("failed to save lamport clock: {err}");
+    fn persist_pending(&mut self) -> io::Result<()> {
+        if !self.pending.index && !self.pending.watermark {
+            return Ok(());
         }
+
+        sync_dirty_dirs(&self.root, &self.pending.dirs)?;
+        let dir = self.root.join(STATE_DIR);
+        let save = |name: &str, bytes: &[u8]| {
+            write_atomic(&dir.join(name), bytes)
+                .map_err(|err| io::Error::new(err.kind(), format!("cannot persist {name}: {err}")))
+        };
+        // Write the watermark before removing its tombstones from the
+        // stored index. Startup can finish pruning after an interruption.
+        if self.pending.watermark {
+            let bytes = bincode::serialize(&self.gc_watermark).map_err(io::Error::other)?;
+            save("gc-watermark.bin", &bytes)?;
+        }
+        save("lamport", &self.lamport.to_le_bytes())?;
+        if self.pending.index {
+            let body = bincode::serialize(&self.entries).map_err(io::Error::other)?;
+            save("entries.bin", &[INDEX_MAGIC, &body[..]].concat())?;
+        }
+        self.pending = PendingWrites::default();
+        Ok(())
     }
 
-    pub fn save_entries(&self) {
-        let path = self.root.join(STATE_DIR).join("entries.bin");
-        if let Ok(body) = bincode::serialize(&self.entries)
-            && let Err(err) = write_atomic(&path, &[INDEX_MAGIC, &body[..]].concat())
-        {
-            tracing::warn!("failed to save entries index: {err}");
-        }
-    }
-
-    pub fn merge_gc_watermark(&mut self, incoming: &GcWatermark) -> (bool, usize) {
+    pub fn merge_gc_watermark(&mut self, incoming: &GcWatermark) -> io::Result<(bool, usize)> {
         let mut changed = false;
         for (origin, lamport) in incoming {
             let local = self.gc_watermark.entry(origin.clone()).or_insert(0);
@@ -957,27 +985,25 @@ impl FolderState {
             }
         }
         if changed {
-            self.save_gc_watermark();
+            self.pending.watermark = true;
             // A merged watermark may cover this node's own origin at or
             // above the current clock (e.g. after the clock file lagged the
             // watermark file). Versions issued at or under the own-origin
             // watermark are dead on arrival — pruned locally and rejected
             // by peers — so jump the clock past it.
             let own_watermark = self.gc_watermark.get(&self.origin).copied().unwrap_or(0);
-            if self.lamport < own_watermark {
-                self.lamport = own_watermark;
-                self.save_lamport();
-            }
+            self.lamport = self.lamport.max(own_watermark);
         }
         let pruned = self.prune_tombstones_covered_by_watermark();
         if pruned > 0 {
             self.lamport += 1;
-            self.save_lamport();
+            self.pending.index = true;
         }
-        (changed, pruned)
+        self.persist_pending()?;
+        Ok((changed, pruned))
     }
 
-    pub fn gc_tombstones_for_converged_root(&mut self) -> usize {
+    pub fn gc_tombstones_for_converged_root(&mut self) -> io::Result<usize> {
         let mut watermark = GcWatermark::new();
         for entry in self.entries.values() {
             if entry.kind != EntryKind::Tombstone {
@@ -987,9 +1013,9 @@ impl FolderState {
             *lamport = (*lamport).max(entry.version.lamport);
         }
         if watermark.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        self.merge_gc_watermark(&watermark).1
+        Ok(self.merge_gc_watermark(&watermark)?.1)
     }
 
     fn is_version_gced(&self, version: &Version) -> bool {
@@ -1014,15 +1040,6 @@ impl FolderState {
             self.live_tree = derive_live_tree(&self.entries);
         }
         count
-    }
-
-    fn save_gc_watermark(&self) {
-        let path = self.root.join(STATE_DIR).join("gc-watermark.bin");
-        if let Ok(bytes) = bincode::serialize(&self.gc_watermark)
-            && let Err(err) = write_atomic(&path, &bytes)
-        {
-            tracing::warn!("failed to save gc watermark: {err}");
-        }
     }
 }
 
@@ -1273,27 +1290,63 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return result;
     }
-    sync_parent_dir(path);
+    sync_parent_dir(path)
+}
+
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        sync_dir(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })?;
+    }
     Ok(())
 }
 
-/// Best-effort fsync of `path`'s directory so a completed rename survives a
-/// crash. Not all platforms allow opening a directory for syncing.
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        sync_dir(parent);
-    }
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?
+        .sync_all()
 }
 
-/// Best-effort fsync of a directory itself, so creates, renames and
-/// deletions inside it survive a crash.
-fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(dir) {
-        let _ = dir.sync_all();
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn sync_dirty_dirs(root: &Path, dirs: &BTreeSet<PathBuf>) -> io::Result<()> {
+    // Parents precede descendants. A deletion or type change can remove a
+    // whole subtree. Its surviving parent must still be synced, and we must
+    // never walk down through a replacement symlink.
+    let mut removed: Option<&Path> = None;
+    for dir in dirs {
+        if removed.is_some_and(|parent| dir.starts_with(parent)) {
+            continue;
+        }
+        if dir != root {
+            let gone = match fs::symlink_metadata(dir) {
+                Ok(meta) => !meta.is_dir(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                Err(err) => return Err(err),
+            };
+            if gone {
+                removed = Some(dir);
+                continue;
+            }
+        }
+        sync_dir(dir).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("cannot sync directory {}: {err}", dir.display()),
+            )
+        })?;
     }
-    #[cfg(not(unix))]
-    let _ = dir;
+    Ok(())
 }
 
 /// Every directory under `root` whose contents a batch touching
@@ -1386,19 +1439,28 @@ fn cleanup_recv_files(state_dir: &Path) {
     }
 }
 
-fn load_saved_lamport(state_dir: &Path) -> u64 {
-    fs::read(state_dir.join("lamport"))
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .map(u64::from_le_bytes)
-        .unwrap_or(0)
+fn load_saved_lamport(state_dir: &Path) -> io::Result<u64> {
+    match fs::read(state_dir.join("lamport")) {
+        Ok(bytes) => bytes
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt lamport clock")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err),
+    }
 }
 
-fn load_gc_watermark(state_dir: &Path) -> GcWatermark {
-    fs::read(state_dir.join("gc-watermark.bin"))
-        .ok()
-        .and_then(|bytes| bincode::deserialize(&bytes).ok())
-        .unwrap_or_default()
+fn load_gc_watermark(state_dir: &Path) -> io::Result<GcWatermark> {
+    match fs::read(state_dir.join("gc-watermark.bin")) {
+        Ok(bytes) => bincode::deserialize(&bytes).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt GC watermark: {err}"),
+            )
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(GcWatermark::new()),
+        Err(err) => Err(err),
+    }
 }
 
 fn remove_path_if_exists(path: &Path) -> io::Result<()> {
@@ -1452,16 +1514,6 @@ fn set_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: Option<u32>) -> io::Result<()> {
-    Ok(())
-}
-
-/// Apply a remote file's mtime and (when tracked) owner to `path`.
-fn apply_file_meta(path: &Path, meta: &crate::entries::FileMeta) -> io::Result<()> {
-    if let Some(ms) = meta.mtime_ms {
-        let file = fs::File::options().write(true).open(path)?;
-        file.set_modified(crate::entries::ms_system_time(ms))?;
-    }
-    apply_owner(path, meta.owner);
     Ok(())
 }
 
@@ -1604,6 +1656,81 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_clock_and_watermark_are_not_silently_reset() {
+        for name in ["lamport", "gc-watermark.bin"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            fs::create_dir(root.join(STATE_DIR)).unwrap();
+            fs::write(root.join(STATE_DIR).join(name), [0xff]).unwrap();
+            let err = FolderState::load_index(root.to_owned(), "a".into()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn failed_clock_save_blocks_index_and_retries_on_unchanged_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut state = FolderState::new(root.to_owned(), "a".into()).unwrap();
+        let dir = root.join(STATE_DIR);
+        let clock = dir.join("lamport");
+        fs::create_dir(&clock).unwrap();
+        fs::write(root.join("file"), b"edit").unwrap();
+        let err = state.rescan().unwrap_err();
+        assert!(err.to_string().contains("lamport"));
+        assert!(!state.is_ready());
+        assert!(!dir.join("entries.bin").exists());
+        let version = state.entry("file").unwrap().version;
+        fs::remove_dir(&clock).unwrap();
+        assert!(state.rescan().unwrap().is_empty());
+        assert!(state.is_ready());
+        assert_eq!(load_saved_lamport(&dir).unwrap(), version.lamport);
+        let restarted = FolderState::new(root.to_owned(), "a".into()).unwrap();
+        assert_eq!(restarted.entry("file").unwrap().version, version);
+    }
+
+    #[test]
+    fn failed_watermark_keeps_stored_tombstone_until_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("file"), b"v1").unwrap();
+        let mut state = FolderState::new(root.to_owned(), "a".into()).unwrap();
+        fs::remove_file(root.join("file")).unwrap();
+        state.rescan().unwrap();
+        let deletion = state.entry("file").unwrap();
+        let watermark = root.join(STATE_DIR).join("gc-watermark.bin");
+        fs::create_dir(&watermark).unwrap();
+        let err = state.gc_tombstones_for_converged_root().unwrap_err();
+        assert!(err.to_string().contains("gc-watermark.bin"));
+        assert!(!state.is_ready());
+        assert_eq!(load_stored_entries(root).unwrap()["file"], deletion);
+        fs::remove_dir(&watermark).unwrap();
+        assert!(state.rescan().unwrap().is_empty());
+        assert!(state.is_ready());
+        assert!(load_stored_entries(root).unwrap().is_empty());
+        let restarted = FolderState::new(root.to_owned(), "a".into()).unwrap();
+        assert_eq!(restarted.gc_watermark()["a"], deletion.version.lamport);
+        assert!(!restarted.should_accept_remote(&deletion));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_sync_root_is_an_error_but_removed_children_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("volume");
+        let dirs = dirty_dirs(&root, &["removed/nested/file".to_string()]);
+        assert_eq!(
+            sync_dirty_dirs(&root, &dirs).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::create_dir(&root).unwrap();
+        sync_dirty_dirs(&root, &dirs).unwrap();
+        std::os::unix::fs::symlink("removed", root.join("removed")).unwrap();
+        sync_dirty_dirs(&root, &dirs).unwrap();
+        assert!(sync_parent_dir(&root.join("removed/child")).is_err());
+    }
+
+    #[test]
     fn lamport_clock_never_falls_below_loaded_entry_versions() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("a.txt");
@@ -1639,7 +1766,7 @@ mod tests {
         let mut incoming = GcWatermark::new();
         incoming.insert("node-a".to_string(), state.lamport() + 50);
         let poisoned_watermark = state.lamport() + 50;
-        state.merge_gc_watermark(&incoming);
+        state.merge_gc_watermark(&incoming).unwrap();
 
         // A deletion must still produce a tombstone that outranks the
         // watermark; otherwise it is pruned locally, rejected by peers,
@@ -2010,7 +2137,7 @@ mod tests {
             state.entries
         );
         assert_eq!(
-            load_saved_lamport(&tmp.path().join(STATE_DIR)),
+            load_saved_lamport(&tmp.path().join(STATE_DIR)).unwrap(),
             state.lamport
         );
         assert!(state.apply_remote_entry(deleted, None).unwrap().is_empty());
@@ -2650,7 +2777,7 @@ mod tests {
         let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
         assert_eq!(state.entry("a.txt").unwrap().kind, EntryKind::Tombstone);
 
-        assert_eq!(state.gc_tombstones_for_converged_root(), 1);
+        assert_eq!(state.gc_tombstones_for_converged_root().unwrap(), 1);
         assert!(state.entry("a.txt").is_none());
     }
 
@@ -2684,8 +2811,7 @@ mod tests {
         let tombstone = state.entry("a.txt").unwrap();
         let tombstone_version = tombstone.version.clone();
 
-        assert_eq!(state.gc_tombstones_for_converged_root(), 1);
-        state.save_entries();
+        assert_eq!(state.gc_tombstones_for_converged_root().unwrap(), 1);
         assert!(state.entry("a.txt").is_none());
         assert_eq!(
             state.gc_watermark().get("node-a").copied(),
@@ -2983,7 +3109,7 @@ mod tests {
             state.entries
         );
         assert_eq!(
-            load_saved_lamport(&tmp.path().join(STATE_DIR)),
+            load_saved_lamport(&tmp.path().join(STATE_DIR)).unwrap(),
             state.lamport
         );
         assert!(state.rescan().unwrap().is_empty());

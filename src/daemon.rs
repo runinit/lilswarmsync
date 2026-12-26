@@ -1119,7 +1119,7 @@ async fn handle_announcement(
     shared.status.note_seen(peer);
     greet_peer(peer, &shared);
     if let Some(snapshot) =
-        merge_remote_gc_watermark(Arc::clone(&shared.state), message_gc_watermark(&message)).await
+        merge_remote_gc_watermark(Arc::clone(&shared.state), message_gc_watermark(&message)).await?
     {
         publish_sync_state(
             &shared.publisher,
@@ -1203,26 +1203,27 @@ fn message_gc_watermark(message: &GossipMessage) -> Option<&GcWatermark> {
 async fn merge_remote_gc_watermark(
     state: Arc<RwLock<FolderState>>,
     gc_watermark: Option<&GcWatermark>,
-) -> Option<StateSnapshot> {
-    let gc_watermark = gc_watermark?;
+) -> io::Result<Option<StateSnapshot>> {
+    let Some(gc_watermark) = gc_watermark else {
+        return Ok(None);
+    };
     if gc_watermark.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut state = state.write().await;
     if !state.is_ready() {
-        return None;
+        return Ok(None);
     }
-    let (changed, pruned) = state.merge_gc_watermark(gc_watermark);
+    let (changed, pruned) = state.merge_gc_watermark(gc_watermark)?;
     if changed {
         tracing::debug!("gc watermark updated origins={}", gc_watermark.len());
     }
     if pruned == 0 {
-        return None;
+        return Ok(None);
     }
     tracing::info!("gc watermark pruned {pruned} tombstones");
-    state.save_entries();
-    Some(StateSnapshot::from_state(&state))
+    Ok(Some(StateSnapshot::from_state(&state)))
 }
 
 async fn record_root_report(root_reports: Arc<RwLock<RootReports>>, message: &GossipMessage) {
@@ -1287,12 +1288,17 @@ pub async fn maybe_gc_tombstones(
         if !state.is_ready() || state.root_hash() != local_root {
             return;
         }
-        let pruned = state.gc_tombstones_for_converged_root();
+        let pruned = match state.gc_tombstones_for_converged_root() {
+            Ok(pruned) => pruned,
+            Err(err) => {
+                tracing::warn!("cannot persist tombstone collection: {err}");
+                return;
+            }
+        };
         if pruned == 0 {
             return;
         }
         tracing::info!("gc converged root pruned {pruned} tombstones");
-        state.save_entries();
         StateSnapshot::from_state(&state)
     };
     publish_sync_state(rpc_client, group, &snapshot, local_origin).await;

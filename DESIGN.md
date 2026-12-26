@@ -268,7 +268,10 @@ every 2 s, so a `remove` takes effect (and is broadcast) without a restart.
 
 Deletes are retained as tombstones until active peers have reported matching
 roots for the deletion. Each node also persists a GC watermark in
-`.lil/gc-watermark.bin` so old versions cannot be reintroduced after restart.
+`.lil/gc-watermark.bin` to reject tombstones already collected. The
+watermark applies only to tombstones. A stale snapshot containing a live
+file can still resurrect a deletion. Isolate stale backups and reseed
+from current replicas into an empty volume with a fresh identity.
 
 When active peers converge on the same root, tombstones covered by the
 converged watermark can be pruned and the new state is announced.
@@ -287,6 +290,7 @@ All state lives in `<sync-folder>/.lil/`:
 | `invites.json` | outstanding invite tokens with expiry |
 | `entries.bin` | persisted replicated entry index |
 | `lamport` | persisted Lamport clock |
+| `scan-cache-v3.bin` | optional local hashes bound to verified file metadata |
 | `gc-watermark.bin` | persisted tombstone GC watermark |
 | `status.json` | live daemon snapshot for `lilswarmsync status`: current sync, each peer's last announced root and Lamport, last contact and last sync outcome; rewritten on change (checked every second), removed on shutdown, and ignored unless its writer pid is running |
 
@@ -308,23 +312,30 @@ characters and capped at 64 characters.
 Older files may contain a `topic_id` field from the previous transport. It is
 ignored and omitted on the next save.
 
-### Index persistence: whole-map rewrite (and when to replace it)
+### Persistence and recovery
 
-`entries.bin` is rewritten in full (serialize, fsync, rename, directory
-fsync) on every applying batch. That was measured before considering
-anything fancier (`scripts/bench-scale.sh`, release build, localhost,
-100k small files + 256 MiB file): the index is 19 MiB, a warm rescan
-takes ~940 ms and a rescan applying one change ~960 ms, so the rewrite
-is inside noise next to the directory walk. The dominant cost at this
-scale is two-node initial sync of many small files (~76 s, per-file
-round trips), not persistence.
+The receiver flushes writes, verifies the staged length and content hash
+and syncs file data before installing an object. A second file sync covers
+the final metadata. On Unix it syncs surviving directories touched by the
+batch, including directories whose own metadata changed. The daemon
+writes a changed GC watermark before the clock and replacement index.
+Each state file uses a synced temporary file, rename and directory sync.
 
-Decision: keep the whole-map snapshot while target volumes stay
-around 100k entries. Revisit when a benchmark at the new target scale
-shows the per-batch save (index bytes ÷ sustained write+fsync rate)
-exceeding the sync round trips it accompanies — roughly at 1M entries
-(~200 MiB rewritten per batch). The replacement options, in order of
-preference:
+Required write errors block root acknowledgements. Repair the reported
+path and run `rescan`. A successful scan retries pending writes even if
+the entries have not changed. Pending work is in memory. A restart uses
+the persisted files and scans the volume to detect changes. A corrupt
+index, clock or watermark stops startup. The scan cache is disposable.
+
+### Index performance
+
+A localhost release run with 100k small files and a 256 MiB file recorded
+a 19 MiB index, a warm scan around 940 ms, a scan with one edit around
+960 ms and an initial sync around 76 s. Those single measurements include
+the walk, rebuilding trees and other work. Repeated content also limits
+what they show about network cost. Keep the whole-map snapshot while
+measuring repeated edits, write and sync cost, and lock time on realistic
+volumes. Options to evaluate include
 
 1. Append-only journal of changed entries per batch with periodic
    snapshot compaction (snapshot stays `write_atomic`; recovery =

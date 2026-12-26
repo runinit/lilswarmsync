@@ -135,6 +135,33 @@ class IntegrityTests(unittest.TestCase):
         cli("wait", self.b, "--peers", "1", "--timeout-secs", "10")
         self.assertEqual((self.a / "file").read_bytes(), b"offline change")
 
+    def test_failed_receiver_index_retries_without_another_edit(self):
+        options = ["--poll", "--interval-ms", "300000"]
+        self.pair(*options)
+        index = self.b / ".lil/entries.bin"
+        index.mkdir()
+        data = b"must survive restart"
+        (self.a / "payload").write_bytes(data)
+        result = cli("flush", self.a, "--peers", "1", "--timeout-secs", "2", check=False)
+        self.assertEqual((self.b / "payload").read_bytes(), data)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(json.loads(result.stdout)["ok"])
+        failed = cli("rescan", self.b, check=False)
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertIn("entries.bin", json.loads(failed.stdout)["error"])
+        index.rmdir()
+        cli("rescan", self.b)
+        self.assertTrue(index.is_file())
+        self.flush()
+        expected = cli("dump-state", self.a, "--prefix", "payload").stdout
+        self.assertEqual(json.loads(expected)["size"], len(data))
+        self.assertEqual(cli("dump-state", self.b, "--prefix", "payload").stdout, expected)
+        stop(self.receiver)
+        self.receiver = self.start(self.b, *options)
+        cli("wait", self.b, "--peers", "1", "--timeout-secs", "10")
+        self.assertEqual((self.b / "payload").read_bytes(), data)
+        self.assertEqual(cli("dump-state", self.b, "--prefix", "payload").stdout, expected)
+
     def check_write_failure(self, size, limit, overwrite=False, delta=False):
         self.pair()
         src, dst = self.a / "payload", self.b / "payload"

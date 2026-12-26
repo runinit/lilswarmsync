@@ -76,6 +76,8 @@ impl Identity {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
             restrict_permissions(parent, 0o700)?;
+            // Persist creation of the state directory itself.
+            crate::state::sync_parent_dir(parent)?;
         }
         match fs::read(path) {
             Ok(bytes) => {
@@ -83,6 +85,8 @@ impl Identity {
                     .try_into()
                     .map_err(|_| io::Error::other("invalid ed25519 key file length"))?;
                 restrict_permissions(path, 0o600)?;
+                // Retry an interrupted first creation before using the key.
+                crate::state::sync_parent_dir(path)?;
                 return Ok(Self {
                     signing_key: SigningKey::from_bytes(&bytes),
                 });
@@ -147,13 +151,7 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // Fsync the directory too: without it a power loss right after first
     // boot can roll back the key file's creation, and the next boot
     // would silently mint a second identity for this folder.
-    #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    result
+    crate::state::sync_parent_dir(path)
 }
 
 /// Clear group/other permission bits on `path` if any are set.
