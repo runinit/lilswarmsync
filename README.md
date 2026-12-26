@@ -80,21 +80,29 @@ lilswarmsync rescan <folder>
 lilswarmsync ping   <folder> [--timeout-secs 5]                # health check: does the daemon answer?
 ```
 
-`flush` and `wait` exit 1 on timeout, so they can gate scripts:
-- **Before a container stops or a Swarm task moves**, run `flush`, so data written
-  just before the stop is not lost.
-- **Before a container starts**, run `wait`, so it doesn't start on a stale copy.
+`ping` checks liveness. During startup, a pending rescan or a failed
+scan, the daemon can answer ping while its roots are unavailable.
+`rescan` and `flush` exit nonzero on a scan error. Repair the reported
+path and run `rescan` to verify the full folder again.
 
-Peers are checked directly with `GetRoot` every 250 ms rather than at the
-next announcement. A peer counts once it reports the same state roots as
-this node. Under continuous writes on several nodes that may never happen,
-so use barriers at quiet moments.
+`flush` and `wait` poll peers directly with `GetRoot`. All counted peers
+must match the same local state and live roots in a single round. The
+commands return both roots on success and exit nonzero on timeout.
+Upgrade all peers before relying on these checks. Older peers can
+report a stale index at startup.
+
+**Before moving a writer**, stop application writes, flush on the source
+and wait on the destination. Two successful commands can involve different
+groups of peers. Compare the returned `live_root` values, the file manifest
+and the last application sequence number independently before allowing the
+destination to write. Keep an external backup and use disposable volumes
+for testing.
 
 Without `--peers`, every active member must match, and a member that is
 down (a drained or wiped Swarm node that was never removed) makes every
 barrier time out. On Swarm, pass `--peers 1` (or a quorum) instead. A node
 that has not joined any peer yet keeps waiting until it has enough of them
-or the timeout passes; `--peers 0` succeeds without any.
+or the timeout passes. `--peers 0` still requires local readiness.
 
 Raw protocol: `{"cmd":"ping"}`, `{"cmd":"status"}`, `{"cmd":"rescan"}`,
 `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`,

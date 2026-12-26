@@ -24,6 +24,8 @@ const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveStatus {
+    #[serde(default)]
+    pub ready: bool,
     pub pid: u32,
     pub started_at_ms: u64,
     pub port: u16,
@@ -151,9 +153,14 @@ pub async fn writer_loop(shared: crate::daemon::DaemonShared, info: DaemonInfo) 
 }
 
 pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonInfo) -> LiveStatus {
-    let (lamport, state_root, live_root) = {
+    let (ready, lamport, state_root, live_root) = {
         let state = shared.state.read().await;
-        (state.lamport(), state.root_hash(), state.live_root_hash())
+        (
+            state.is_ready(),
+            state.lamport(),
+            state.root_hash(),
+            state.live_root_hash(),
+        )
     };
     let members = shared.group.read().await.members();
     let reports = shared.root_reports.read().await;
@@ -183,6 +190,7 @@ pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonI
         .collect();
 
     LiveStatus {
+        ready,
         pid: std::process::id(),
         started_at_ms: info.started_at_ms,
         port: info.port,
@@ -231,6 +239,9 @@ pub fn unix_ms() -> u64 {
 
 /// Peer state as shown by `status`.
 pub fn peer_state(status: &LiveStatus, peer: &PeerLive) -> &'static str {
+    if !status.ready {
+        return "waiting";
+    }
     if status
         .syncing
         .as_ref()
@@ -277,6 +288,7 @@ mod tests {
 
     fn sample() -> LiveStatus {
         LiveStatus {
+            ready: true,
             pid: 42,
             started_at_ms: 1,
             port: 4000,

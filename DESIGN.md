@@ -158,13 +158,17 @@ drops its scan-cache entry, so a cached hash keyed by an older
 `.lil/control.sock` (0600) accepts one JSON request line per connection.
 `ping` is answered without taking any state lock, so a health check passes
 during a long scan but fails if the daemon's runtime stops answering.
-`flush` runs a full rescan under the reconcile gate, announces the new roots
-straight away, then polls every active peer with `GetRoot` (2 s timeout per
-probe, every 250 ms). It succeeds once `min_peers` peers (default: all)
-report either the roots it started with or this node's current roots. While
-the group has fewer active peers than needed (or none, with the default),
-it keeps polling until the deadline; `min_peers: 0` succeeds at once. `wait`
-is the same without the rescan.
+`flush` runs a full scan under the reconcile gate. An incomplete scan
+fails the request. Until the initial scan or any required recovery scan
+succeeds, the daemon withholds its roots, tree, objects and GC decisions.
+Control status reports `ready: false` during this time.
+
+A barrier polls active peers with `GetRoot` (2 s per probe, 250 ms between
+rounds). A successful round matches one pair of verified state and live
+roots, rechecked locally after probing. A barrier with `min_peers: 0`
+requires only local readiness. The default requires every active peer
+and at least one. `wait` skips the forced rescan. Independent barriers can
+still confirm different states on disconnected groups.
 
 ## Group Keys
 
@@ -211,7 +215,7 @@ member ledger and matches the authenticated RPC peer.
 | Message | Published by | When |
 |---|---|---|
 | `FilesystemChanged` | any node | after local filesystem changes |
-| `SyncState` | any node | on startup, to each peer the first time it is heard from, when the state changed since the last announcement (checked every `--announce-interval-secs`), and every 60 s |
+| `SyncState` | ready nodes | after startup verification or recovery, to each peer the first time it is heard from, when the state changed since the last announcement (checked every `--announce-interval-secs`), and every 60 s |
 | `Peers` | any node | after join/removal and periodically |
 | `Endpoints` | any node | on startup, after a join, and periodically |
 

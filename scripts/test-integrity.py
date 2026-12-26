@@ -46,7 +46,7 @@ class IntegrityTests(unittest.TestCase):
         self.key = self.root / "key"
         self.key.write_text(cli("keygen").stdout)
 
-    def start(self, folder, *extra):
+    def start(self, folder, *extra, wait_for="initial scan done"):
         folder.mkdir(exist_ok=True)
         args = [BINARY, "watch", folder, "--group-key-file", self.key, *extra]
         if folder == self.b:
@@ -60,7 +60,7 @@ class IntegrityTests(unittest.TestCase):
             )
         self.addCleanup(stop, child)
         deadline = time.monotonic() + 10
-        while "initial scan done" not in log.read_text():
+        while wait_for not in log.read_text():
             if child.poll() is not None or time.monotonic() >= deadline:
                 self.fail(log.read_text())
             time.sleep(0.02)
@@ -94,6 +94,46 @@ class IntegrityTests(unittest.TestCase):
         ignore.unlink()
         self.flush()
         self.assertEqual(dst.read_bytes(), b"changed")
+
+    def assert_unready(self):
+        cli("ping", self.b, "--timeout-secs", "2")
+        # Both the local barrier (even with zero peers) and remote GetRoot
+        # must exclude B's stale index. The two stored roots still match.
+        for folder, peers in [(self.b, "0"), (self.a, "1")]:
+            with self.subTest(folder=folder.name):
+                result = cli("wait", folder, "--peers", peers, "--timeout-secs", "1", check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(json.loads(result.stdout)["ok"])
+
+    def test_unverified_startup_and_scan_failure(self):
+        options = ["--poll", "--interval-ms", "300000"]
+        self.pair(*options)
+        (self.a / "file").write_bytes(b"baseline")
+        self.flush()
+        stop(self.receiver)
+        dst = self.b / "file"
+        dst.unlink()
+        # Pause the scan at a known read without sleeping or depending on
+        # disk throughput. Release it with invalid data, then repair it.
+        ignore = self.b / ".nolil"
+        os.mkfifo(ignore)
+        self.receiver = self.start(self.b, *options, wait_for="initial scan started")
+        self.assert_unready()
+        with os.fdopen(os.open(ignore, os.O_WRONLY | os.O_NONBLOCK), "wb") as writer:
+            writer.write(b"\xff")
+        log = self.b.with_suffix(".log")
+        deadline = time.monotonic() + 5
+        while "scan failed" not in log.read_text():
+            if time.monotonic() >= deadline:
+                self.fail(log.read_text())
+            time.sleep(0.02)
+        self.assertNotIn("initial scan done", log.read_text())
+        self.assert_unready()
+        ignore.unlink()
+        dst.write_bytes(b"offline change")
+        cli("rescan", self.b)
+        cli("wait", self.b, "--peers", "1", "--timeout-secs", "10")
+        self.assertEqual((self.a / "file").read_bytes(), b"offline change")
 
     def check_write_failure(self, size, limit, overwrite=False, delta=False):
         self.pair()

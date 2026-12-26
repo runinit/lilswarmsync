@@ -214,6 +214,7 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
     );
     if let Some(live) = &live {
         let activity = match &live.syncing {
+            _ if !live.ready => "waiting for verified local state".to_string(),
             Some(syncing) => format!(
                 "syncing with {} for {}",
                 display_name(&addresses, &syncing.peer),

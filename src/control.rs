@@ -160,7 +160,10 @@ async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInf
             json!({ "ok": true, "status": status })
         }
         ControlRequest::Rescan => match rescan(shared).await {
-            Ok(snapshot) => json!({ "ok": true, "state_root": hex(snapshot.state_root) }),
+            Ok(snapshot) if snapshot.ready => {
+                json!({ "ok": true, "state_root": hex(snapshot.state_root) })
+            }
+            Ok(_) => json!({ "ok": false, "error": "scan superseded by deferred rescan" }),
             Err(err) => scan_error(err),
         },
         ControlRequest::Flush {
@@ -197,10 +200,8 @@ fn roots(snapshot: &StateSnapshot) -> ([u8; 32], [u8; 32]) {
 
 /// Wait until enough active peers report this node's roots.
 ///
-/// A peer counts once its roots equal either the target (this node's state
-/// when the barrier started) or this node's current state (both moved on
-/// together). Under continuous concurrent writes neither may ever hold, so
-/// barriers are meant for quiescent moments such as container stop/start.
+/// Each round checks one verified pair of roots. If a scan or remote
+/// apply changes that pair during the probes, discard the round.
 async fn barrier(
     shared: &DaemonShared,
     min_peers: Option<usize>,
@@ -208,42 +209,61 @@ async fn barrier(
     started: Instant,
 ) -> Value {
     let deadline = started + Duration::from_millis(timeout_ms.min(MAX_TIMEOUT_MS));
-    let target_snapshot = StateSnapshot::from_state(&*shared.state.read().await);
-    let target = roots(&target_snapshot);
-    // Nudge peers now rather than at the next announce tick.
-    publish_sync_state(
-        &shared.publisher,
-        Arc::clone(&shared.group),
-        &target_snapshot,
-        &shared.local_origin,
-    )
-    .await;
-
+    let mut announced = None;
     loop {
+        let snapshot = StateSnapshot::from_state(&*shared.state.read().await);
+        if !snapshot.ready {
+            if Instant::now() >= deadline {
+                return json!({
+                    "ok": false,
+                    "error": "timed out waiting for verified local state",
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                });
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+            continue;
+        }
+        let current = roots(&snapshot);
+        if announced != Some(current) {
+            publish_sync_state(
+                &shared.publisher,
+                Arc::clone(&shared.group),
+                &snapshot,
+                &shared.local_origin,
+            )
+            .await;
+            announced = Some(current);
+        }
         let peers = shared.group.read().await.active_peers();
         // A node that has not joined anyone yet (or a group smaller than
         // asked for) keeps waiting: peers may still join before the deadline.
         // Only an explicit `--peers 0` succeeds without any peer.
         let needed = min_peers.unwrap_or(peers.len());
         let enough_members = needed <= peers.len() && (needed > 0 || min_peers.is_some());
-        let current = roots(&StateSnapshot::from_state(&*shared.state.read().await));
-        let (matched, lagging) = if enough_members {
-            probe(shared, &peers, target, current).await
+        let (matched, lagging) = if enough_members && needed > 0 {
+            probe(shared, &peers, current).await
         } else {
             (Vec::new(), Vec::new())
         };
         let waited_ms = started.elapsed().as_millis() as u64;
-        if enough_members && matched.len() >= needed {
+        let unchanged = {
+            let state = shared.state.read().await;
+            state.is_ready() && (state.root_hash(), state.live_root_hash()) == current
+        };
+        if enough_members && matched.len() >= needed && unchanged {
             return json!({
                 "ok": true,
                 "state_root": hex(current.0),
+                "live_root": hex(current.1),
                 "matched": matched,
                 "needed": needed,
                 "waited_ms": waited_ms,
             });
         }
         if Instant::now() >= deadline {
-            let error = if enough_members {
+            let error = if !unchanged {
+                "timed out: local state changed during peer checks".to_string()
+            } else if enough_members {
                 format!("timed out: {} of {needed} peers in sync", matched.len())
             } else {
                 format!(
@@ -267,7 +287,6 @@ async fn barrier(
 async fn probe(
     shared: &DaemonShared,
     peers: &[NodeId],
-    target: ([u8; 32], [u8; 32]),
     current: ([u8; 32], [u8; 32]),
 ) -> (Vec<String>, Vec<String>) {
     let mut set = JoinSet::new();
@@ -277,7 +296,7 @@ async fn probe(
             let roots = tokio::time::timeout(PEER_PROBE_TIMEOUT, rpc.get_root(peer)).await;
             let in_sync = matches!(
                 roots,
-                Ok(Ok((state, live, _))) if (state, live) == target || (state, live) == current
+                Ok(Ok((state, live, _))) if (state, live) == current
             );
             (peer, in_sync)
         });

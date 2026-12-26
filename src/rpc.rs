@@ -984,22 +984,9 @@ async fn handle_get_object(
     state: &Arc<RwLock<FolderState>>,
     group: &Arc<RwLock<GroupState>>,
 ) -> io::Result<()> {
-    if !group.read().await.is_active_member(&peer) {
-        conn.send_json(&ResponseMessage::Error {
-            request_id,
-            message: "peer is not a group member".to_string(),
-        })
-        .await?;
-        return Ok(());
-    }
-
-    let object = state.read().await.object_file(content_hash);
-    let Some((path, expected_size)) = object else {
-        conn.send_json(&ResponseMessage::Error {
-            request_id,
-            message: format!("object {} not found", hex(content_hash)),
-        })
-        .await?;
+    let Some((path, expected_size)) =
+        member_object(conn, request_id, content_hash, peer, state, group).await?
+    else {
         return Ok(());
     };
 
@@ -1058,10 +1045,15 @@ async fn member_object(
 ) -> io::Result<Option<(PathBuf, u64)>> {
     let message = if !group.read().await.is_active_member(&peer) {
         "peer is not a group member".to_string()
-    } else if let Some(object) = state.read().await.object_file(content_hash) {
-        return Ok(Some(object));
     } else {
-        format!("object {} not found", hex(content_hash))
+        let state = state.read().await;
+        if !state.is_ready() {
+            "local state is not ready".to_string()
+        } else if let Some(object) = state.object_file(content_hash) {
+            return Ok(Some(object));
+        } else {
+            format!("object {} not found", hex(content_hash))
+        }
     };
     conn.send_json(&ResponseMessage::Error {
         request_id,
@@ -1350,6 +1342,12 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
+            if !state.is_ready() {
+                return ResponseMessage::Error {
+                    request_id,
+                    message: "local state is not ready".into(),
+                };
+            }
             ResponseMessage::Root {
                 request_id,
                 state_root: state.root_hash(),
@@ -1371,6 +1369,12 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
+            if !state.is_ready() {
+                return ResponseMessage::Error {
+                    request_id,
+                    message: "local state is not ready".into(),
+                };
+            }
             ResponseMessage::Node {
                 request_id,
                 node: state.node(&prefix),
@@ -1381,6 +1385,12 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
+            if !state.is_ready() {
+                return ResponseMessage::Error {
+                    request_id,
+                    message: "local state is not ready".into(),
+                };
+            }
             ResponseMessage::Entries {
                 request_id,
                 entries: entries_for_prefix(&state, &prefix),
@@ -1396,6 +1406,12 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
+            if !state.is_ready() {
+                return ResponseMessage::Error {
+                    request_id,
+                    message: "local state is not ready".into(),
+                };
+            }
             let all = entries_for_prefix(&state, &prefix);
             let (entries, next_offset) = page_slice(&all, offset, limit);
             ResponseMessage::EntriesPage {

@@ -81,12 +81,12 @@ lilswarmsync status /data                   # every peer "synced", same root
 (The shell function runs the CLI inside the local task; use it for every
 command below.)
 
-Note: on a **pre-filled** volume the daemon answers `ping` and serves
-peers from its saved index right away, while its first full scan of
-`/data` runs in the background. Changes made while a node was down
-appear once that scan finishes (`initial scan done` in the log). The
-healthcheck start period is 60 s, covering process start and index
-load only.
+On a **pre-filled** volume the daemon answers `ping` while its first
+full scan runs. The 60 s healthcheck start period covers process start
+and index loading. Only a completed scan makes local state eligible for
+`wait` and peer root checks. Inspect the logs for `initial scan done`.
+After a scan error, repair the affected path and run
+`lilswarmsync rescan /data`. Upgrade every node for this test.
 
 Logs: `docker service logs -f lilswarmsync_lilswarmsync`. Expect
 `joined group via seed` and no `WARN` lines. A `seed ... did not resolve`
@@ -119,7 +119,7 @@ answer, and a drained node blocks them.
 | 6 | Partition | Block TCP 7420 between node 3 and the others for 2 min (iptables in the task's network namespace, or `docker network disconnect`); edit and delete files on both sides; restore | All converge after healing. Edit-vs-delete is decided by version: an edit made after the delete's version survives, an older edit does not — either outcome is correct if all nodes agree. During the partition `flush --peers 1` on node 1 succeeds and plain `flush` times out listing node 3 |
 | 7 | Drain and wipe | `docker node update --availability drain node3`; wipe `/var/lib/lilvol` on node 3; set it back to `active`; then `lilswarmsync remove /data <old node-3 id>` | Node 3 rejoins with a new ID and pulls everything; after the remove, `peers` shows the old ID as Removed and plain `flush` works again |
 | 8 | Eviction | Stop node 3's task (drain it), then `lilswarmsync remove /data <node-3 id>`; set it back to `active` | Node 3 stays Removed in `peers` on all nodes, even though it still has the key |
-| 9 | App move | Writer app on node 1 appends to `/var/lib/lilvol/app1/seq.log`; stop it; `flush /data --peers 1` on node 1; `wait /data --peers 1` on node 2; start the app on node 2 | No missing or duplicated records |
+| 9 | App move | Writer app on node 1 appends to `/var/lib/lilvol/app1/seq.log`; stop it; `flush /data --peers 1` on node 1; `wait /data --peers 1` on node 2. Verify matching `live_root`, file checksums and final sequence number before starting the app on node 2 | Stop on any mismatch, even when both commands passed. No missing or duplicated records |
 | 10 | Restart all | `docker service update --force lilswarmsync_lilswarmsync` | All rejoin with the same IDs; data unchanged |
 
 ## 7. When something fails

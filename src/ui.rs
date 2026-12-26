@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 
 #[derive(Clone)]
 pub struct StateSnapshot {
+    pub ready: bool,
     pub state_root: [u8; 32],
     pub live_root: [u8; 32],
     pub lamport: u64,
@@ -25,6 +26,7 @@ pub struct StateSnapshot {
 impl StateSnapshot {
     pub fn from_state(state: &FolderState) -> Self {
         Self {
+            ready: state.is_ready(),
             state_root: state.root_hash(),
             live_root: state.live_root_hash(),
             lamport: state.lamport(),
@@ -98,7 +100,7 @@ pub async fn render_status_view(
         let peer = member.id.parse::<NodeId>().ok();
         let online = peer.is_some_and(|peer| addresses.contains_key(&peer));
         let is_syncing = peer.is_some_and(|peer| syncing_peer == Some(peer));
-        let synced = reports.is_synced(&member.id, &local);
+        let synced = local.ready && reports.is_synced(&member.id, &local);
         let label = peer
             .and_then(|p| addresses.get(&p))
             .and_then(|info| info.name.as_deref())

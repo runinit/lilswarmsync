@@ -80,8 +80,16 @@ impl LegacyEntry {
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(Debug, PartialEq)]
+enum ScanStatus {
+    NeedsFull,
+    Scanning,
+    Ready,
+}
+
 #[derive(Debug)]
 pub struct FolderState {
+    scan_status: ScanStatus,
     root: PathBuf,
     origin: String,
     lamport: u64,
@@ -101,6 +109,7 @@ pub struct FolderState {
 /// run `observe_full` or `observe_paths`, then hand both back to
 /// `FolderState::finish_scan`.
 pub(crate) struct ScanJob {
+    needs_full: bool,
     root: PathBuf,
     cache: crate::scan::ScanCache,
 }
@@ -133,11 +142,8 @@ enum ParentState {
 }
 
 impl FolderState {
-    /// Load the persisted index (entries, clock, watermark) and derive
-    /// the trees from it, without scanning the folder. The daemon
-    /// serves this state over RPC immediately at startup; the initial
-    /// scan then runs through the normal gated scan path and corrects
-    /// anything that changed on disk while the daemon was down.
+    /// Load the persisted index as a baseline. Its roots are ineligible
+    /// for reconciliation until a full scan verifies the folder on disk.
     pub fn load_index(root: PathBuf, origin: String) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
         let state_dir = root.join(STATE_DIR);
@@ -161,6 +167,7 @@ impl FolderState {
         let own_watermark = gc_watermark.get(&origin).copied().unwrap_or(0);
         let scan_cache = crate::scan::ScanCache::load(&state_dir);
         let mut state = Self {
+            scan_status: ScanStatus::NeedsFull,
             root,
             origin,
             lamport: saved_lamport.max(max_entry_lamport).max(own_watermark),
@@ -175,7 +182,6 @@ impl FolderState {
         if state.prune_tombstones_covered_by_watermark() > 0 {
             state.save_entries();
         }
-        // Serve last run's roots until the first scan finishes.
         state.tree = derive_tree(&state.entries);
         state.live_tree = derive_live_tree(&state.entries);
         Ok(state)
@@ -199,6 +205,14 @@ impl FolderState {
         }
         state.save_lamport();
         Ok(state)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.scan_status == ScanStatus::Ready
+    }
+
+    pub fn require_full_scan(&mut self) {
+        self.scan_status = ScanStatus::NeedsFull;
     }
 
     pub fn root(&self) -> &Path {
@@ -736,7 +750,12 @@ impl FolderState {
     /// is handed back (the daemon serializes both behind its reconcile
     /// gate), or a stale observation could overwrite a remote change.
     pub fn take_scan_job(&mut self) -> ScanJob {
+        // A failed or cancelled job leaves the state unverified. Only a
+        // complete observation can bring it back into service.
+        let needs_full = !self.is_ready();
+        self.scan_status = ScanStatus::Scanning;
         ScanJob {
+            needs_full,
             root: self.root.clone(),
             cache: std::mem::take(&mut self.scan_cache),
         }
@@ -823,6 +842,10 @@ impl FolderState {
         if !changes.is_empty() {
             self.save_lamport();
             self.save_entries();
+        }
+        // A later deferred event can invalidate an in-flight scan.
+        if self.scan_status == ScanStatus::Scanning {
+            self.scan_status = ScanStatus::Ready;
         }
         Ok(changes)
     }
@@ -1021,6 +1044,9 @@ impl ScanJob {
     }
 
     pub fn observe_paths(&mut self, abs_paths: Vec<PathBuf>) -> io::Result<ScanObservation> {
+        if self.needs_full {
+            return self.observe_full();
+        }
         let canonical_paths: Vec<PathBuf> = abs_paths
             .into_iter()
             .filter_map(|p| normalize_event_path(&p))
@@ -2964,7 +2990,7 @@ mod tests {
     }
 
     #[test]
-    fn load_index_serves_saved_roots_without_scanning() {
+    fn loaded_roots_are_ineligible_until_a_complete_scan() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         fs::write(root.join("a.txt"), "original").unwrap();
@@ -2973,12 +2999,11 @@ mod tests {
         assert_ne!(saved_root, [0; 32]);
         drop(state);
 
-        // The file changes while "down". load_index must still serve
-        // the saved state (that is what RPC answers with until the
-        // initial scan finishes).
+        // The loaded state is only a baseline for the initial scan.
         fs::write(root.join("a.txt"), "changed while down").unwrap();
         fs::write(root.join("b.txt"), "new while down").unwrap();
         let mut state = FolderState::load_index(root.clone(), "node-a".to_string()).unwrap();
+        assert!(!state.is_ready());
         assert_eq!(state.root_hash(), saved_root);
         assert!(state.entries.contains_key("a.txt"));
         assert!(!state.entries.contains_key("b.txt"));
@@ -2988,6 +3013,25 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert_ne!(state.root_hash(), saved_root);
         assert!(state.entries.contains_key("b.txt"));
+        assert!(state.is_ready());
+    }
+
+    #[test]
+    fn a_deferred_event_requires_a_new_full_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(tmp.path().to_owned(), "a".into()).unwrap();
+        let mut job = state.take_scan_job();
+        assert!(!state.is_ready());
+        let before = job.observe_full().unwrap();
+        fs::write(tmp.path().join("missed"), "edit").unwrap();
+        state.require_full_scan();
+        state.finish_scan(job, before).unwrap();
+        assert!(!state.is_ready());
+        state
+            .apply_paths(vec![tmp.path().join("unrelated")])
+            .unwrap();
+        assert!(state.is_ready());
+        assert!(state.entries.contains_key("missed"));
     }
 
     #[test]

@@ -307,10 +307,8 @@ pub async fn run_sync(
     let group = Arc::new(RwLock::new(GroupState::load_or_init(peers_path, local_id)?));
     let bootstrap = group.read().await.active_peers();
     let state = {
-        // Load the persisted index only: RPC and the control socket
-        // start serving last run's roots at once, and the initial scan
-        // runs right after startup through the gated scan path (below).
-        // Hashing a large volume no longer leaves the daemon deaf.
+        // Start control and discovery quickly. The loaded roots remain
+        // private until the initial gated scan verifies the volume.
         let folder = folder.clone();
         let origin = local_origin.clone();
         let s = tokio::task::spawn_blocking(move || FolderState::load_index(folder, origin))
@@ -392,16 +390,6 @@ pub async fn run_sync(
         print_start(&state, local_id, rpc_port, &bootstrap, poll, interval_ms);
     }
 
-    {
-        let state = state.read().await;
-        publish_sync_state(
-            &rpc_client,
-            Arc::clone(&group),
-            &StateSnapshot::from_state(&state),
-            &local_origin,
-        )
-        .await;
-    }
     publish_peers(&rpc_client, Arc::clone(&group), &local_origin).await;
     publish_endpoints(
         &rpc_client,
@@ -420,10 +408,6 @@ pub async fn run_sync(
     );
     let mut publish_tracker = PublishTracker::default();
     {
-        let state = state.read().await;
-        publish_tracker.mark_sync(&StateSnapshot::from_state(&state));
-    }
-    {
         let group = group.read().await;
         publish_tracker.mark_peers(&group.members());
     }
@@ -438,6 +422,8 @@ pub async fn run_sync(
         name: name.clone(),
     };
     tokio::spawn(live::writer_loop(shared.clone(), daemon_info.clone()));
+    // Take the gate before accepting requests or running the event loop.
+    let initial_gate = Arc::clone(&shared.reconcile_gate).lock_owned().await;
     crate::control::spawn(shared.clone(), Arc::new(daemon_info));
     if status {
         tokio::spawn(status_view_loop(
@@ -449,35 +435,20 @@ pub async fn run_sync(
             local_origin.clone(),
         ));
     }
-    maybe_gc_tombstones(
-        Arc::clone(&state),
-        Arc::clone(&group),
-        Arc::clone(&root_reports),
-        &rpc_client,
-        &local_origin,
-    )
-    .await;
-
-    // The initial scan, now that RPC and the control socket are up. It
-    // runs under the reconcile gate like any other full rescan, so it
-    // cannot race a remote apply; peers are served the loaded index
-    // meanwhile (an object whose file changed while we were down may
-    // fail the receiver's hash check once and is then retried against
-    // the scanned state).
     {
         let shared = shared.clone();
-        let rpc_client = rpc_client.clone();
-        let bootstrap = bootstrap.clone();
         tokio::spawn(async move {
+            let _gate = initial_gate;
             tracing::info!("initial scan started");
             let started = Instant::now();
-            handle_filesystem_event(&shared, Vec::new()).await;
-            tracing::info!(
-                "initial scan done elapsed_ms={}",
-                started.elapsed().as_millis()
-            );
-            // Catch up on anything peers announced while we were down.
-            probe_all_peers(&rpc_client, &shared, &bootstrap);
+            match apply_filesystem_paths(&shared, Vec::new()).await {
+                Ok(snapshot) if snapshot.ready => tracing::info!(
+                    "initial scan done elapsed_ms={}",
+                    started.elapsed().as_millis()
+                ),
+                Ok(_) => tracing::info!("initial scan superseded by deferred rescan"),
+                Err(err) => tracing::warn!("initial scan failed: {err}"),
+            }
         });
     }
 
@@ -554,7 +525,7 @@ pub async fn run_sync(
                     let state = state.read().await;
                     StateSnapshot::from_state(&state)
                 };
-                if publish_tracker.should_publish_sync(&snapshot) {
+                if snapshot.ready && publish_tracker.should_publish_sync(&snapshot) {
                     publish_sync_state(&rpc_client, Arc::clone(&group), &snapshot, &local_origin).await;
                     publish_tracker.mark_sync(&snapshot);
                 }
@@ -760,6 +731,7 @@ async fn handle_filesystem_event(shared: &DaemonShared, paths: Vec<PathBuf>) {
             background_scan(shared, paths).await;
         }
         Err(_) => {
+            shared.state.write().await.require_full_scan();
             shared.sync_activity.defer_rescan();
             tracing::debug!("filesystem event deferred while remote sync is active");
             if shared.sync_activity.schedule_drain() {
@@ -802,7 +774,11 @@ pub async fn apply_filesystem_paths(
     // Scanning stats, hashes, and sleeps waiting for unstable files; run it
     // on the blocking pool so a slow file cannot stall the async workers
     // serving RPCs and announcements.
-    let job = state.write().await.take_scan_job();
+    let (job, recovering) = {
+        let mut state = state.write().await;
+        let recovering = !state.is_ready();
+        (state.take_scan_job(), recovering)
+    };
     let observed = tokio::task::spawn_blocking(move || {
         let mut job = job;
         let observation = if paths.is_empty() {
@@ -842,7 +818,21 @@ pub async fn apply_filesystem_paths(
         changes_count,
         scan_start.elapsed().as_millis()
     );
-    if changes_count > 0 {
+    if !snapshot.ready {
+        return Ok(snapshot);
+    }
+    if recovering {
+        // Peers may have joined or announced while we could not reconcile.
+        publish_sync_state(
+            &shared.publisher,
+            Arc::clone(&shared.group),
+            &snapshot,
+            &shared.local_origin,
+        )
+        .await;
+        let peers = shared.group.read().await.active_peers();
+        probe_all_peers(&shared.publisher, shared, &peers);
+    } else if changes_count > 0 {
         tracing::info!("filesystem changed paths={changes_count}");
         publish_filesystem_changed(
             &shared.publisher,
@@ -862,6 +852,9 @@ pub(crate) async fn publish_sync_state(
     state: &StateSnapshot,
     origin: &str,
 ) {
+    if !state.ready {
+        return;
+    }
     let message = GossipMessage::SyncState {
         origin: origin.to_string(),
         state_root: state.state_root,
@@ -1072,6 +1065,14 @@ fn greet_peer(peer: NodeId, shared: &DaemonShared) {
             let state = shared.state.read().await;
             StateSnapshot::from_state(&state)
         };
+        if !snapshot.ready {
+            shared
+                .greeted_peers
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&peer);
+            return;
+        }
         let message = GossipMessage::SyncState {
             origin: shared.local_origin.clone(),
             state_root: snapshot.state_root,
@@ -1209,6 +1210,9 @@ async fn merge_remote_gc_watermark(
     }
 
     let mut state = state.write().await;
+    if !state.is_ready() {
+        return None;
+    }
     let (changed, pruned) = state.merge_gc_watermark(gc_watermark);
     if changed {
         tracing::debug!("gc watermark updated origins={}", gc_watermark.len());
@@ -1265,6 +1269,9 @@ pub async fn maybe_gc_tombstones(
     let (local_root, active_peer_ids) = {
         let state = state.read().await;
         let group = group.read().await;
+        if !state.is_ready() {
+            return;
+        }
         (state.root_hash(), group.active_peer_ids())
     };
     let converged = root_reports
@@ -1277,7 +1284,7 @@ pub async fn maybe_gc_tombstones(
 
     let snapshot = {
         let mut state = state.write().await;
-        if state.root_hash() != local_root {
+        if !state.is_ready() || state.root_hash() != local_root {
             return;
         }
         let pruned = state.gc_tombstones_for_converged_root();
@@ -1353,7 +1360,7 @@ fn spawn_probe_runner(rpc_client: RpcClient, shared: DaemonShared, peer: NodeId)
 }
 
 /// Ask every known peer for its current root and reconcile if it
-/// differs. Used once after the initial scan: announcements a peer
+/// differs. Used after startup and recovery: announcements a peer
 /// sent while this daemon was down are gone, and without this a
 /// restarted node would wait for the next heartbeat (60 s) to catch
 /// up. The zero roots are placeholders — with
@@ -1394,6 +1401,9 @@ async fn run_probe(
             StateSnapshot::from_state(&state)
         };
 
+        if !local.ready {
+            return;
+        }
         let sync_result =
             if remote_state_root == local.state_root && remote_live_root == local.live_root {
                 Ok(None)

@@ -55,11 +55,17 @@ observed on disposable local nodes unless marked as inspection.
   now gets the named error and verifies the edit arrives after repair.
   A partial observation test preserves the indexed child of an unstable
   directory. Each full scan uses one set of ignore rules throughout.
-- [ ] **E4 · P1 · Separate liveness from readiness (C4).** On restart a
+- [x] **E4 · P1 · Separate liveness from readiness (C4).** On restart a
   missing file passed wait before the scan finished. Keep ping responsive.
   Exclude startup, deferred and failed scan state from successful barriers,
   root reports and GC until a successful full scan. Exercise both ends
   over real sockets. Never log successful completion for a deferred scan.
+  Linux regression, 2026-12-26. Pausing an initial scan with a FIFO
+  reproduced stale acknowledgements at both ends. Ping stayed available
+  after the fix, local and remote waits failed during the pause and after
+  a scan error, and repair plus rescan converged on the offline edit.
+  A unit test verifies that an intervening event requires a fresh scan.
+  Upgrade every daemon before relying on these gates.
 - [ ] **E5 · P1 · Make persistence failures visible (B1/B4).** Blocking
   the receiver's index rename still let the source flush succeed. A
   subsequent unchanged scan never retried. Require a durable retry before
@@ -103,7 +109,9 @@ observed on disposable local nodes unless marked as inspection.
   let a destination require it. Test non-overlapping groups, mixed old
   and current replies, GC and timeouts. Define mixed-version behavior
   before changing the protocol. Until then quiesce the writer and verify
-  destination bytes and final sequence number independently.
+  destination bytes and final sequence number independently. E4 now counts
+  one pair of roots per round and returns both. Requiring the writer's
+  checkpoint at the destination and four-node validation are still open.
 - [ ] **G2 · P2 · Bind stop to a folder.** A stale PID for another live
   daemon stopped the wrong volume. Verify control socket or lock ownership
   and process lifetime, keep PID cleanup under the owning lock and test
