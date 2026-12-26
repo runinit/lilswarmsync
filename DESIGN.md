@@ -426,6 +426,7 @@ and syncs file data before installing an object. A second file sync covers
 the final metadata. On Unix it syncs surviving directories touched by the
 batch, including directories whose own metadata changed. The daemon
 writes a changed GC watermark before the clock and replacement index.
+It skips the clock write when the same value is already durable.
 Each state file uses a synced temporary file, rename and directory sync.
 
 Required write errors block root acknowledgements. Repair the reported
@@ -435,6 +436,13 @@ the persisted files and scans the volume to detect changes. A corrupt
 index, clock or watermark stops startup. The scan cache is disposable.
 
 ### Index performance
+
+Incremental changes update direct names and recompute affected ancestor
+hashes in both trees. Rehashing a wide ancestor still visits its immediate
+members. Repeated identical file observations keep the cache clean. A
+changed index or cache still requires a whole snapshot. Use
+`python3 scripts/profile-edits.py` to trace per-batch writes and syncs
+on Linux.
 
 A localhost release run with 100k small files and a 256 MiB file recorded
 a 19 MiB index, a warm scan around 940 ms, a scan with one edit around

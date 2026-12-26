@@ -5,7 +5,7 @@
 use crate::entries::{Entry, EntryKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TreeNode {
     pub prefix: String,
     pub entries: BTreeMap<String, [u8; 32]>,
@@ -53,102 +53,61 @@ pub(crate) fn update_tree_snapshot(
     changed_paths: &[String],
     include: impl Fn(&Entry) -> bool,
 ) {
-    let mut dirty: BTreeSet<String> = BTreeSet::new();
+    // The snapshot already indexes direct entries and children. Patch the
+    // changed names, then propagate only their ancestor hashes bottom-up.
+    // A missing directory entry can still have included descendants.
+    let mut dirty = BTreeSet::new();
     for path in changed_paths {
-        dirty.insert(path.clone());
+        let current = entries.get(path).filter(|entry| include(entry));
+        if current.is_some_and(|e| e.kind == EntryKind::Dir) || snapshot.nodes.contains_key(path) {
+            dirty.insert(path.clone());
+        }
         dirty.extend(ancestors(path));
+        let parent = ensure_node(snapshot, parent_path(path));
+        let name = basename(path);
+        match current {
+            Some(entry) => {
+                parent.entries.insert(name, hash_entry(entry));
+            }
+            None => {
+                parent.entries.remove(&name);
+            }
+        }
     }
-
-    for path in changed_paths {
-        if !snapshot.nodes.contains_key(path) {
+    for path in dirty.into_iter().rev() {
+        let directory = entries
+            .get(&path)
+            .is_some_and(|e| e.kind == EntryKind::Dir && include(e));
+        let node = ensure_node(snapshot, path.clone());
+        if !path.is_empty() && !directory && node.entries.is_empty() && node.children.is_empty() {
+            snapshot.nodes.remove(&path);
+            if let Some(parent) = snapshot.nodes.get_mut(&parent_path(&path)) {
+                parent.children.remove(&basename(&path));
+            }
             continue;
         }
-        let still_included = entries.get(path).is_some_and(&include);
-        if still_included {
-            continue;
-        }
-        let prefix = format!("{path}/");
-        let descendants: Vec<String> = snapshot
-            .nodes
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .cloned()
-            .collect();
-        for desc in descendants {
-            dirty.extend(ancestors(&desc));
-            dirty.insert(desc);
-        }
-    }
-
-    let mut by_parent: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
-    for entry in entries.values() {
-        if include(entry) {
-            by_parent
-                .entry(parent_path(&entry.path))
-                .or_default()
-                .push(entry);
-        }
-    }
-
-    // Key-only child index over existing nodes plus every dirty path (dirty
-    // paths may be inserted as new nodes during the pass below). Hashes are
-    // read from the live snapshot so children updated or removed earlier in
-    // the bottom-up walk are observed correctly.
-    let mut child_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for key in snapshot.nodes.keys().chain(dirty.iter()) {
-        if key.is_empty() {
-            continue;
-        }
-        child_keys
-            .entry(parent_path(key))
-            .or_default()
-            .insert(key.clone());
-    }
-
-    for node_path in dirty.iter().rev() {
-        let direct_entries: BTreeMap<String, [u8; 32]> = by_parent
-            .get(node_path)
-            .map(|es| {
-                es.iter()
-                    .map(|e| (basename(&e.path), hash_entry(e)))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let direct_children: BTreeMap<String, [u8; 32]> = child_keys
-            .get(node_path)
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|k| snapshot.nodes.get(k).map(|v| (basename(k), v.hash)))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let is_directory = entries
-            .get(node_path)
-            .is_some_and(|entry| entry.kind == EntryKind::Dir && include(entry));
-        if node_path.is_empty()
-            || is_directory
-            || !direct_entries.is_empty()
-            || !direct_children.is_empty()
-        {
-            let prefix = display_prefix(node_path);
-            let hash = hash_node(&prefix, &direct_entries, &direct_children);
-            snapshot.nodes.insert(
-                node_path.clone(),
-                TreeNode {
-                    prefix,
-                    entries: direct_entries,
-                    children: direct_children,
-                    hash,
-                },
-            );
+        let hash = hash_node(&node.prefix, &node.entries, &node.children);
+        node.hash = hash;
+        if path.is_empty() {
+            snapshot.root_hash = hash;
         } else {
-            snapshot.nodes.remove(node_path);
+            ensure_node(snapshot, parent_path(&path))
+                .children
+                .insert(basename(&path), hash);
         }
     }
+}
 
-    snapshot.root_hash = snapshot.nodes.get("").map(|n| n.hash).unwrap_or([0; 32]);
+fn ensure_node(snapshot: &mut TreeSnapshot, path: String) -> &mut TreeNode {
+    snapshot
+        .nodes
+        .entry(path)
+        .or_insert_with_key(|key| TreeNode {
+            prefix: display_prefix(key),
+            entries: BTreeMap::new(),
+            children: BTreeMap::new(),
+            hash: [0; 32],
+        })
 }
 
 fn derive_tree_with(

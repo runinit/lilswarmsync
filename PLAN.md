@@ -276,13 +276,21 @@ unverified. A loopback port change exercises endpoint replacement only.
   its two-byte sibling. Tests cover retry, independent progress on a
   failed transfer, cancelled leaders and waiters, and cancellation while
   waiting to install staged files.
-- [ ] **H4 · Medium (D0/D2).** Both incremental trees regroup all entries,
-  the cache and index are whole snapshots. E5 removed the duplicate save
-  at the end of reconciliation. Measure
-  repeated single-file edits, bytes and fsyncs per batch. Remove redundant
-  saves with crash tests. Keep the journal decision provisional. A
-  single pair of full scans cannot isolate write cost or justify a
-  fixed 1M-entry threshold.
+- [x] **H4 · Medium (D0/D2).** Patch direct hashes and rehash dirty
+  ancestors. Both incremental maps matched complete derivation across
+  160 mixed batches. Skip identical cache records and previously synced
+  clock values. The lower-clock install test reproduced the duplicate
+  write, then checked the clock inode, bytes and stored version across
+  SIGKILL after acknowledgement. This does not simulate a power cut.
+
+  `python3 scripts/profile-edits.py` traces Linux release tests with
+  strace on a 1,024-file fixture. Across 20 batches per case on tmpfs,
+  median snapshot writes and sync calls for local single-file edits
+  stayed at 227,131.5 bytes and six calls. Duplicate events stayed at
+  zero. Installing a lower-clock remote directory dropped from 123,776.5
+  bytes and six calls to 123,768.5 bytes and four calls. Changed indexes
+  and caches remain whole snapshots. Defer the journal decision to I2,
+  with no fixed entry-count threshold.
 - [ ] **H5 · Medium (C2/C3/D4).** Bound the raw watcher queue and outgoing
   fanout. Include discovery, retries and headers when evaluating total
   stall time under the global gate. Run the missing 50-edit burst with

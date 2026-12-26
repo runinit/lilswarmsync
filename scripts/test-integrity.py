@@ -47,10 +47,10 @@ class IntegrityTests(unittest.TestCase):
         self.key = self.root / "key"
         self.key.write_text(cli("keygen").stdout)
 
-    def start(self, folder, *extra, wait_for="initial scan done"):
+    def start(self, folder, *extra, wait_for="initial scan done", seed=True):
         folder.mkdir(exist_ok=True)
         args = [BINARY, "watch", folder, "--group-key-file", self.key, *extra]
-        if folder == self.b:
+        if folder == self.b and seed:
             port = (self.a / ".lil/port").read_text().strip()
             args.extend(["--seed", f"127.0.0.1:{port}"])
         log = folder.with_suffix(".log")
@@ -200,6 +200,35 @@ class IntegrityTests(unittest.TestCase):
         result = cli("wait", self.b, "--peers", "1", "--timeout-secs", "5", check=False)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.b / "payload").read_bytes(), b"missed edit")
+
+    def test_lower_clock_install_survives_kill_after_ack(self):
+        options = ["--poll", "--interval-ms", "300000"]
+        self.b.mkdir()
+        for i in range(5):
+            (self.b / f"local-{i}").write_text(str(i))
+        stop(self.start(self.b, *options, seed=False))
+        clock = self.b / ".lil/lamport"
+        before = clock.stat().st_ino, clock.read_bytes()
+        self.a.mkdir()
+        (self.a / "older").write_bytes(b"lower clock, independent file")
+        self.pair(*options)
+        self.flush()
+        expected = cli("dump-state", self.a, "--prefix", "older").stdout
+        self.assertTrue(expected.strip())
+        self.receiver.kill()
+        self.receiver.wait(timeout=5)
+        self.assertEqual((clock.stat().st_ino, clock.read_bytes()), before)
+        self.assertEqual(cli("dump-state", self.b, "--prefix", "older").stdout, expected)
+        self.receiver = self.start(self.b, *options)
+        cli("wait", self.b, "--peers", "1", "--timeout-secs", "10")
+        self.assertEqual((self.b / "older").read_bytes(), b"lower clock, independent file")
+        self.assertEqual(cli("dump-state", self.b, "--prefix", "older").stdout, expected)
+        for i in range(5):
+            self.assertEqual((self.b / f"local-{i}").read_text(), str(i))
+        (self.b / "next").write_text("after restart")
+        cli("rescan", self.b)
+        self.assertGreater(int.from_bytes(clock.read_bytes(), "little"),
+                           int.from_bytes(before[1], "little"))
 
     def test_failed_receiver_index_retries_without_another_edit(self):
         options = ["--poll", "--interval-ms", "300000"]

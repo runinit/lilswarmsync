@@ -41,7 +41,7 @@ pub(crate) struct ObservedFile {
     pub(crate) meta: crate::entries::FileMeta,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedFile {
     size: u64,
     mtime: SystemTime,
@@ -137,15 +137,18 @@ impl ScanCache {
         let Ok(mtime) = metadata.modified() else {
             return;
         };
-        self.files.insert(
-            relative.to_string(),
-            CachedFile {
-                size: metadata.len(),
-                mtime,
-                stat_key: stat_key(metadata),
-                content_hash: hash,
-            },
-        );
+        let observed = CachedFile {
+            size: metadata.len(),
+            mtime,
+            stat_key: stat_key(metadata),
+            content_hash: hash,
+        };
+        // Recent files must still be hashed, but identical observations
+        // need not rewrite the complete cache.
+        if self.files.get(relative) == Some(&observed) {
+            return;
+        }
+        self.files.insert(relative.to_string(), observed);
         self.dirty = true;
     }
 }
@@ -527,6 +530,20 @@ pub(crate) fn normalize_event_path(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rehashing_identical_metadata_and_content_keeps_saved_cache_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let metadata = write_aged_file(&tmp.path().join("file"), "sample");
+        let mut cache = ScanCache::default();
+        cache.record("file", &metadata, [1; 32]);
+        cache.save(tmp.path());
+        assert!(!cache.dirty);
+        cache.record("file", &metadata, [1; 32]);
+        assert!(!cache.dirty);
+        cache.record("file", &metadata, [2; 32]);
+        assert!(cache.dirty);
+    }
 
     fn write_aged_file(path: &Path, contents: &str) -> fs::Metadata {
         fs::write(path, contents).unwrap();

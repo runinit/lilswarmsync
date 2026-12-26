@@ -133,6 +133,7 @@ pub struct FolderState {
     root: PathBuf,
     origin: String,
     lamport: u64,
+    persisted_lamport: u64,
     gc: GcState,
     ignore_patterns: Vec<crate::ignore::IgnorePattern>,
     entries: BTreeMap<String, Entry>,
@@ -210,6 +211,7 @@ impl FolderState {
             root,
             origin,
             lamport: saved_lamport.max(max_entry_lamport).max(watermark),
+            persisted_lamport: saved_lamport,
             gc,
             ignore_patterns: Vec::new(),
             objects: HashMap::new(),
@@ -1083,7 +1085,12 @@ impl FolderState {
             let body = bincode::serialize(&self.gc).map_err(io::Error::other)?;
             save("gc-watermark.bin", &[GC_MAGIC, &body[..]].concat())?;
         }
-        save("lamport", &self.lamport.to_le_bytes())?;
+        // A lower-clock incoming batch still needs its index save. Advance
+        // this marker only after the clock and parent directory are synced.
+        if self.lamport != self.persisted_lamport {
+            save("lamport", &self.lamport.to_le_bytes())?;
+            self.persisted_lamport = self.lamport;
+        }
         if self.pending.index {
             let body = bincode::serialize(&self.entries).map_err(io::Error::other)?;
             save("entries.bin", &[INDEX_MAGIC, &body[..]].concat())?;
@@ -3033,6 +3040,90 @@ mod tests {
         for untouched in ["a", "a.", "a0", "a0/1", "ab/1"] {
             assert_eq!(state.entry(untouched).unwrap().kind, EntryKind::File);
         }
+    }
+
+    #[test]
+    fn incremental_maps_match_full_derivation_after_mixed_batches() {
+        let mut entries = BTreeMap::new();
+        let mut tree = derive_tree(&entries);
+        let mut live = derive_live_tree(&entries);
+        let paths = [
+            "a",
+            "a/child",
+            "a/child/deep",
+            "a/child/peer",
+            "a0",
+            "a0/x",
+            "implicit/一/ü",
+            "empty",
+        ];
+        let mut seed = 71u32;
+        for round in 0..160 {
+            let mut changed = Vec::new();
+            for _ in 0..1 + round % 5 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let path = paths[(seed >> 29) as usize];
+                let kind = match seed % 5 {
+                    0 => None,
+                    1 => Some(EntryKind::Tombstone),
+                    2 => Some(EntryKind::Dir),
+                    3 => Some(EntryKind::File),
+                    _ => Some(EntryKind::Symlink),
+                };
+                if let Some(kind) = kind {
+                    entries.insert(path.to_owned(), remote_entry(path, kind, round + 1));
+                } else {
+                    entries.remove(path);
+                }
+                changed.push(path.to_owned());
+            }
+            update_tree_snapshot(&mut tree, &entries, &changed, |_| true);
+            update_tree_snapshot(&mut live, &entries, &changed, |e| {
+                e.kind != EntryKind::Tombstone
+            });
+            for (actual, expected) in [
+                (&tree, derive_tree(&entries)),
+                (&live, derive_live_tree(&entries)),
+            ] {
+                assert_eq!(actual.root_hash, expected.root_hash, "round {round}");
+                assert_eq!(actual.nodes, expected.nodes, "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run with scripts/profile-edits.py on Linux"]
+    fn profile_incremental_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let aged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for i in 0u32..1024 {
+            let path = root.join(format!("d{:02}/f{i:04}", i / 32));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, i.to_le_bytes()).unwrap();
+            fs::File::open(path).unwrap().set_modified(aged).unwrap();
+        }
+        let mut state = FolderState::new(root.to_owned(), "profile".into()).unwrap();
+        let file = root.join("d00/f0000");
+        for i in 1u32..=20 {
+            fs::write(&file, i.to_le_bytes()).unwrap();
+            fs::File::open(&file).unwrap().set_modified(aged).unwrap();
+            eprintln!("PROFILE_EDIT");
+            let start = std::time::Instant::now();
+            assert_eq!(state.apply_paths(vec![file.clone()]).unwrap().len(), 1);
+            let elapsed = start.elapsed();
+            eprintln!("PROFILE_NOOP");
+            assert!(state.apply_paths(vec![file.clone()]).unwrap().is_empty());
+            eprintln!("PROFILE_REMOTE");
+            let entry = remote_entry(&format!("received-{i:02}"), EntryKind::Dir, u64::from(i));
+            assert_eq!(state.apply_remote_entry(entry, None).unwrap().len(), 1);
+            eprintln!("PROFILE_END");
+            eprintln!("edit_us={}", elapsed.as_micros());
+        }
+        let persisted = FolderState::load_index(root.to_owned(), "profile".into()).unwrap();
+        assert_eq!(persisted.root_hash(), state.root_hash());
+        assert_eq!(persisted.live_root_hash(), state.live_root_hash());
+        assert_eq!(fs::read(file).unwrap(), 20u32.to_le_bytes());
     }
 
     fn remote_entry(path: &str, kind: EntryKind, lamport: u64) -> Entry {
