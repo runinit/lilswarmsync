@@ -35,13 +35,18 @@ observed on disposable local nodes unless marked as inspection.
   afterwards, including delta fallback. The original watcher probe kept
   all 70,000 bytes and the receiver installed and indexed nothing.
   The workflow now runs the regressions after a locked debug build.
-- [ ] **E2 · P1 · Bind hashes to verified observations (B2).** Replacing an
+- [x] **E2 · P1 · Bind hashes to verified observations (B2).** Replacing an
   open 192 MiB file with the same size, mode and mtime left the old hash
   cached for the new inode through two full rescans. Hash an open handle,
   check identity and changes around the read and against the final path.
   Record only the validated metadata. Retire potentially poisoned v2
   caches. Force a replacement during hashing and verify a fresh scan
   and cache reload against the replacement bytes.
+  Verified a forced mid-read rename and v2 invalidation in unit tests.
+  The Linux 192 MiB probe now matches a cold rehash on the first scan
+  and both rescans. Upgrading incurs one full rehash for cache v3.
+  The parallel suite hit the lock failure tracked in G2a. The isolated
+  lock test and the full serial suite passed.
 - [ ] **E3 · P1 · Surface scan errors.** Invalid UTF-8 in `.nolil` caused
   rescan and flush to succeed with stale bytes. Propagate scanner errors
   and incomplete observations through both commands. Test an unreadable
@@ -99,6 +104,9 @@ observed on disposable local nodes unless marked as inspection.
   daemon stopped the wrong volume. Verify control socket or lock ownership
   and process lifetime, keep PID cleanup under the owning lock and test
   two simultaneous folders and a replacement process.
+- [ ] **G2a · Lock lifetime.** The daemon guard test failed to reacquire
+  the folder after PID cleanup during one parallel run. Check the lifetime
+  of duplicate descriptors across guard shutdown.
 - [ ] **G3 · P2 · Distinguish membership, routing and freshness.** Four
   nodes sharing one seed learned all IDs without a full address mesh.
   A chain timed out at one of three matches. Test single, chained and

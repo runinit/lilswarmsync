@@ -2,7 +2,7 @@
 //! detection (hash-after-stable-mtime), symlink reading, and event-path
 //! canonicalisation for incremental updates.
 //!
-//! A local, best-effort stat cache (`.lil/scan-cache-v2.bin`) lets
+//! A local, best-effort stat cache (`.lil/scan-cache-v3.bin`) lets
 //! rescans skip re-hashing files whose stat data is unchanged. The key
 //! includes ctime, inode and device (Unix) alongside size and mtime, so
 //! an edit that preserves size and restores mtime (tar, `rsync -t`)
@@ -21,9 +21,10 @@ const FILE_STABLE_AGE: Duration = Duration::from_secs(1);
 pub(crate) const FILE_STABILITY_PAUSE: Duration = Duration::from_millis(250);
 pub(crate) const FILE_STABILITY_ATTEMPTS: usize = 8;
 
-const SCAN_CACHE_FILE: &str = "scan-cache-v2.bin";
-/// Pre-v2 cache (size+mtime only); deleted on load, never read.
-const SCAN_CACHE_FILE_V1: &str = "scan-cache.bin";
+const SCAN_CACHE_FILE: &str = "scan-cache-v3.bin";
+// v1 used size+mtime alone. v2 could bind a hash to a different inode
+// when a file was replaced mid-scan. Both require a one-time rehash.
+const OLD_CACHES: [&str; 2] = ["scan-cache.bin", "scan-cache-v2.bin"];
 
 pub(crate) struct ScanResult {
     pub(crate) entries: BTreeMap<String, Entry>,
@@ -79,9 +80,9 @@ pub(crate) struct ScanCache {
 
 impl ScanCache {
     pub(crate) fn load(state_dir: &Path) -> Self {
-        // The v1 key (size+mtime) could vouch for changed content; make
-        // sure no older binary sharing this state dir resurrects it.
-        let _ = fs::remove_file(state_dir.join(SCAN_CACHE_FILE_V1));
+        for name in OLD_CACHES {
+            let _ = fs::remove_file(state_dir.join(name));
+        }
         fs::read(state_dir.join(SCAN_CACHE_FILE))
             .ok()
             .and_then(|bytes| bincode::deserialize(&bytes).ok())
@@ -164,13 +165,14 @@ pub(crate) fn observe_file_cached(
             meta: crate::entries::FileMeta::of_file(&metadata),
         }));
     }
-    let observed = observe_file_when_stable(path, metadata, wait_for_recent)?;
-    if let Some(observed) = &observed
-        && let Ok(metadata) = fs::symlink_metadata(path)
-    {
-        cache.record(relative, &metadata, observed.content_hash);
-    }
-    Ok(observed)
+    observe_cache_miss(
+        path,
+        relative,
+        metadata,
+        wait_for_recent,
+        cache,
+        hash_open_file,
+    )
 }
 
 pub(crate) fn scan_folder(root: &Path, cache: &mut ScanCache) -> io::Result<ScanResult> {
@@ -322,10 +324,13 @@ pub(crate) fn read_supported_symlink(path: &Path) -> io::Result<Option<String>> 
     Ok(Some(target))
 }
 
-pub(crate) fn observe_file_when_stable(
+fn observe_cache_miss(
     path: &Path,
+    relative: &str,
     mut before: fs::Metadata,
     wait_for_recent: bool,
+    cache: &mut ScanCache,
+    mut hash: impl FnMut(&mut fs::File) -> io::Result<[u8; 32]>,
 ) -> io::Result<Option<ObservedFile>> {
     for attempt in 0..FILE_STABILITY_ATTEMPTS {
         if wait_for_recent && is_recently_modified(&before) {
@@ -338,21 +343,41 @@ pub(crate) fn observe_file_when_stable(
             continue;
         }
 
-        let content_hash = hash_file(path)?;
-        let after_hash = fs::symlink_metadata(path)?;
-        if !after_hash.is_file() {
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A symlink or FIFO may have replaced the regular file.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options.open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
             return Ok(None);
         }
-        if same_file_observation(&before, &after_hash) {
-            return Ok(Some(ObservedFile {
-                content_hash,
-                size: after_hash.len(),
-                mode: mode(&after_hash),
-                meta: crate::entries::FileMeta::of_file(&after_hash),
-            }));
+        if same_file_observation(&before, &opened) {
+            let content_hash = hash(&mut file)?;
+            let after = file.metadata()?;
+            let current = fs::symlink_metadata(path)?;
+            if same_file_observation(&opened, &after) && same_file_observation(&after, &current) {
+                // Never re-stat the pathname for the cache key. It may now
+                // name yet another file, unrelated to the bytes we read.
+                cache.record(relative, &after, content_hash);
+                return Ok(Some(ObservedFile {
+                    content_hash,
+                    size: after.len(),
+                    mode: mode(&after),
+                    meta: crate::entries::FileMeta::of_file(&after),
+                }));
+            }
+            before = current;
+        } else {
+            before = fs::symlink_metadata(path)?;
         }
-
-        before = after_hash;
+        if !before.is_file() {
+            return Ok(None);
+        }
         if attempt + 1 < FILE_STABILITY_ATTEMPTS {
             std::thread::sleep(FILE_STABILITY_PAUSE);
         }
@@ -361,7 +386,10 @@ pub(crate) fn observe_file_when_stable(
 }
 
 pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = fs::File::open(path)?;
+    hash_open_file(&mut fs::File::open(path)?)
+}
+
+fn hash_open_file(file: &mut fs::File) -> io::Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -375,7 +403,10 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
 }
 
 fn same_file_observation(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    left.len() == right.len()
+    left.is_file()
+        && right.is_file()
+        && stat_key(left) == stat_key(right)
+        && left.len() == right.len()
         && left.modified().ok() == right.modified().ok()
         && mode(left) == mode(right)
 }
@@ -590,6 +621,60 @@ mod tests {
         // No lossy stand-in ("bad-\u{fffd}.txt") was indexed.
         assert_eq!(result.entries.len(), 1);
         assert!(result.entries.keys().all(|k| !k.contains('\u{fffd}')));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_during_hash_retries_and_caches_only_verified_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("data");
+        let staging = tmp.path().join("replacement");
+        let before = write_aged_file(&path, "old");
+        fs::write(&staging, "new").unwrap();
+        fs::File::open(&staging)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let mut cache = ScanCache::default();
+        let mut reads = 0;
+        let observed = observe_cache_miss(&path, "data", before, false, &mut cache, |file| {
+            reads += 1;
+            if reads == 1 {
+                fs::rename(&staging, &path)?;
+            }
+            hash_open_file(file)
+        })
+        .unwrap()
+        .unwrap();
+        let expected = *blake3::hash(b"new").as_bytes();
+        assert_eq!(reads, 2);
+        assert_eq!(observed.content_hash, expected);
+        cache.save(tmp.path());
+        let mut loaded = ScanCache::load(tmp.path());
+        assert_eq!(
+            loaded.lookup("data", &fs::metadata(&path).unwrap()),
+            Some(expected)
+        );
+        let scan = scan_folder(tmp.path(), &mut loaded).unwrap();
+        assert_eq!(scan.entries["data"].content_hash, Some(expected));
+    }
+
+    #[test]
+    fn never_trust_a_v2_hash_even_if_the_stat_key_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let metadata = write_aged_file(&tmp.path().join("data"), "new");
+        let mut cache = ScanCache::default();
+        cache.record("data", &metadata, [7; 32]);
+        let v2 = tmp.path().join("scan-cache-v2.bin");
+        fs::write(&v2, bincode::serialize(&cache).unwrap()).unwrap();
+        let mut loaded = ScanCache::load(tmp.path());
+        assert!(!v2.exists());
+        assert_eq!(loaded.lookup("data", &metadata), None);
+        let scan = scan_folder(tmp.path(), &mut loaded).unwrap();
+        assert_eq!(
+            scan.entries["data"].content_hash,
+            Some(*blake3::hash(b"new").as_bytes())
+        );
     }
 
     #[test]

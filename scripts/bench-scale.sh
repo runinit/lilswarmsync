@@ -61,7 +61,7 @@ until grep -q "initial scan done" "$W/a.log" 2>/dev/null; do sleep 0.2; done
 T1=$(now_ms)
 grep "initial scan done" "$W/a.log" | tail -1
 echo "initial scan (process start -> scan done): $((T1 - T0)) ms"
-echo "index: $(du -h "$W/A/.lil/entries.bin" | cut -f1) entries.bin, $(du -h "$W/A/.lil/scan-cache-v2.bin" 2>/dev/null | cut -f1) scan cache"
+echo "index: $(du -h "$W/A/.lil/entries.bin" | cut -f1) entries.bin, $(du -h "$W/A/.lil/scan-cache-v3.bin" 2>/dev/null | cut -f1) scan cache"
 
 echo "== warm rescan (no changes)"
 T0=$(now_ms)
