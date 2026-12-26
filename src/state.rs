@@ -8,11 +8,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use crate::entries::{
-    placeholder_version, same_observed_state, tombstone_entry, validate_symlink_target,
+use crate::entries::{same_observed_state, tombstone_entry, validate_symlink_target};
+use crate::ignore::{
+    IGNORE_FILE_NAME, STATE_DIR, load_ignore_patterns, should_ignore, valid_sync_path,
 };
-use crate::ignore::{IGNORE_FILE_NAME, STATE_DIR, load_ignore_patterns, should_ignore};
-use crate::scan::{mode, normalize_event_path, relative_path, scan_dir, scan_folder};
+use crate::scan::{normalize_event_path, relative_path, scan_event, scan_folder, scannable_path};
 use crate::tree::{
     TreeSnapshot, derive_live_tree, derive_tree, normalize_prefix, update_tree_snapshot,
 };
@@ -151,6 +151,7 @@ pub struct FolderState {
 /// `FolderState::finish_scan`.
 pub(crate) struct ScanJob {
     needs_full: bool,
+    ignore_patterns: Vec<crate::ignore::IgnorePattern>,
     root: PathBuf,
     cache: crate::scan::ScanCache,
 }
@@ -158,17 +159,9 @@ pub(crate) struct ScanJob {
 /// What a `ScanJob` saw on disk; applied to the index by `finish_scan`.
 pub(crate) enum ScanObservation {
     Full(crate::scan::ScanResult),
-    Paths(Vec<(String, PathObservation)>),
-}
-
-pub(crate) enum PathObservation {
-    /// Ignored or unsupported: leave the index alone.
-    Skip,
-    Missing,
-    Entry(Entry),
-    Dir {
-        entry: Entry,
-        children: BTreeMap<String, Entry>,
+    Paths {
+        roots: BTreeSet<String>,
+        entries: BTreeMap<String, Entry>,
     },
 }
 
@@ -358,9 +351,15 @@ impl FolderState {
     }
 
     pub fn should_accept_remote(&self, remote: &Entry) -> bool {
-        if validate_remote_path(&remote.path).is_err()
-            || should_ignore(&remote.path, &self.ignore_patterns)
-        {
+        if !valid_sync_path(&remote.path) {
+            tracing::warn!("skipping invalid remote path {:?}", remote.path);
+            return false;
+        }
+        if should_ignore(
+            &remote.path,
+            remote.kind == EntryKind::Dir,
+            &self.ignore_patterns,
+        ) {
             return false;
         }
         if self.gc.covers_live(remote)
@@ -370,7 +369,7 @@ impl FolderState {
         }
         // Require a winning directory before restoring any children below
         // a deleted or replaced parent, regardless of which side pulls first.
-        if remote.kind != EntryKind::Tombstone && self.has_non_dir_ancestor(&remote.path) {
+        if remote.kind != EntryKind::Tombstone && self.has_blocking_ancestor(remote) {
             return false;
         }
         self.entries
@@ -379,18 +378,27 @@ impl FolderState {
             .unwrap_or(true)
     }
 
-    pub(crate) fn has_non_dir_ancestor(&self, path: &str) -> bool {
-        let mut end = 0;
-        while let Some(offset) = path[end..].find('/') {
-            end += offset;
-            if self
-                .entries
-                .get(&path[..end])
-                .is_some_and(|e| e.kind != EntryKind::Dir)
-            {
-                return true;
+    pub(crate) fn has_blocking_ancestor(&self, entry: &Entry) -> bool {
+        let mut path = entry.path.as_str();
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            path = parent;
+            let Some(ancestor) = self.entries.get(parent) else {
+                continue;
+            };
+            if ancestor.kind == EntryKind::Dir {
+                continue;
             }
-            end += 1;
+            // A negated rule can include a child whose parent directory
+            // has no transferable entry. Only a newer live exception can
+            // recreate such a parent, and never through a file or symlink.
+            if ancestor.kind == EntryKind::Tombstone
+                && entry.kind != EntryKind::Tombstone
+                && entry.version > ancestor.version
+                && should_ignore(parent, true, &self.ignore_patterns)
+            {
+                continue;
+            }
+            return true;
         }
         false
     }
@@ -494,7 +502,12 @@ impl FolderState {
         object_tmp_path: Option<&Path>,
         changed_paths: &mut Vec<String>,
     ) -> io::Result<Vec<Change>> {
-        validate_remote_path(&remote.path)?;
+        if !valid_sync_path(&remote.path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid remote path {:?}", remote.path),
+            ));
+        }
         if !self.should_accept_remote(&remote) {
             if let Some(tmp) = object_tmp_path {
                 let _ = fs::remove_file(tmp);
@@ -853,6 +866,7 @@ impl FolderState {
         };
         ScanJob {
             needs_full,
+            ignore_patterns: self.ignore_patterns.clone(),
             root: self.root.clone(),
             cache: std::mem::take(&mut self.scan_cache),
         }
@@ -882,57 +896,63 @@ impl FolderState {
                     return Err(unstable_path(path));
                 }
                 self.ignore_patterns = live.ignore_patterns;
-                let mut seen = BTreeSet::new();
-                for (path, live_entry) in live.entries {
-                    seen.insert(path.clone());
-                    self.update_entry(&path, live_entry, &mut changes);
+                let missing: Vec<_> = self
+                    .entries
+                    .keys()
+                    .filter(|path| !live.entries.contains_key(*path))
+                    .cloned()
+                    .collect();
+                for (path, entry) in live.entries {
+                    self.update_entry(&path, entry, &mut changes);
                 }
-                let old_paths: Vec<String> = self.entries.keys().cloned().collect();
-                for path in old_paths {
-                    if seen.contains(&path) {
-                        continue;
-                    }
-                    if should_ignore(&path, &self.ignore_patterns) {
-                        // Exclusion withdraws the object and its advertisement
-                        // without sending a delete or touching local bytes.
-                        self.remove_entry(&path);
-                        self.pending.index = true;
-                        continue;
-                    }
-                    let Some(old) = self.entries.get(&path).cloned() else {
+                for path in missing {
+                    let Some(old) = self.entries.get(&path) else {
                         continue;
                     };
-                    if old.kind == EntryKind::Tombstone {
-                        continue;
+                    if !valid_sync_path(&path)
+                        || should_ignore(&path, old.kind == EntryKind::Dir, &self.ignore_patterns)
+                    {
+                        // Withdraw exclusions and legacy invalid names from
+                        // the index without deleting their bytes anywhere.
+                        self.remove_entry(&path);
+                        self.pending.index = true;
+                    } else if old.kind != EntryKind::Tombstone {
+                        self.record_deletion(old.clone(), None, &mut changes);
                     }
-                    let version = self.next_version();
-                    let new = tombstone_entry(&path, &old, version);
-                    self.set_entry(path.clone(), new.clone());
-                    changes.push(Change {
-                        path,
-                        old: Some(old),
-                        new,
-                    });
                 }
                 self.tree = derive_tree(&self.entries);
                 self.live_tree = derive_live_tree(&self.entries);
             }
-            ScanObservation::Paths(observed) => {
-                for (relative, observation) in observed {
-                    match observation {
-                        PathObservation::Skip => {}
-                        PathObservation::Missing => {
-                            self.tombstone_descendants(&relative, &mut changes);
-                        }
-                        PathObservation::Entry(live) => {
-                            self.update_entry(&relative, live, &mut changes);
-                        }
-                        PathObservation::Dir { entry, children } => {
-                            self.update_entry(&relative, entry, &mut changes);
-                            for (path, live) in children {
-                                self.update_entry(&path, live, &mut changes);
-                            }
-                        }
+            ScanObservation::Paths { roots, entries } => {
+                // A directory event is a complete observation of that
+                // subtree, including absent children of ignored parents.
+                let mut missing = BTreeSet::new();
+                for root in roots {
+                    if !entries.contains_key(&root)
+                        && self
+                            .entries
+                            .get(&root)
+                            .is_some_and(|e| e.kind != EntryKind::Tombstone)
+                    {
+                        missing.insert(root.clone());
+                    }
+                    missing.extend(
+                        self.live_descendants(&root)
+                            .filter(|old| !entries.contains_key(&old.path))
+                            .map(|old| old.path.clone()),
+                    );
+                }
+                for (path, entry) in entries {
+                    self.update_entry(&path, entry, &mut changes);
+                }
+                for path in missing {
+                    if let Some(old) = self
+                        .entries
+                        .get(&path)
+                        .filter(|e| e.kind != EntryKind::Tombstone)
+                        .cloned()
+                    {
+                        self.record_deletion(old, None, &mut changes);
                     }
                 }
                 if !changes.is_empty() {
@@ -980,18 +1000,6 @@ impl FolderState {
         if replaces_dir_with_non_dir {
             self.tombstone_child_descendants(path, None, changes);
         }
-    }
-
-    fn tombstone_descendants(&mut self, relative: &str, changes: &mut Vec<Change>) {
-        if let Some(old) = self
-            .entries
-            .get(relative)
-            .filter(|e| e.kind != EntryKind::Tombstone)
-            .cloned()
-        {
-            self.record_deletion(old, None, changes);
-        }
-        self.tombstone_child_descendants(relative, None, changes);
     }
 
     fn live_descendants(&self, relative: &str) -> impl Iterator<Item = &Entry> {
@@ -1179,115 +1187,43 @@ impl ScanJob {
         }
 
         let ignore_patterns = load_ignore_patterns(&self.root)?;
-        let mut observed = Vec::new();
-        let mut skipped_non_utf8 = 0_usize;
+        if ignore_patterns != self.ignore_patterns {
+            // A rule-file event may have been coalesced or lost.
+            return self.observe_full();
+        }
+        let mut entries = BTreeMap::new();
+        let mut roots = BTreeSet::new();
+        let mut unstable = BTreeSet::new();
+        let mut walk = crate::scan::ScanWalk {
+            entries: &mut entries,
+            unstable: &mut unstable,
+            cache: &mut self.cache,
+            skipped_non_utf8: 0,
+        };
         for abs_path in canonical_paths {
             let relative = match relative_path(&self.root, &abs_path) {
-                Ok(Some(r)) if !r.is_empty() => r,
+                Ok(Some(r)) if !r.is_empty() && scannable_path(&r) => r,
                 Ok(None) => {
-                    skipped_non_utf8 += 1;
+                    walk.skipped_non_utf8 += 1;
                     continue;
                 }
                 _ => continue,
             };
-            let observation = if should_ignore(&relative, &ignore_patterns) {
-                PathObservation::Skip
-            } else {
-                self.observe_one_path(&abs_path, &relative, &ignore_patterns)?
-            };
-            observed.push((relative, observation));
+            scan_event(
+                &self.root,
+                &abs_path,
+                &relative,
+                &ignore_patterns,
+                &mut walk,
+            )?;
+            roots.insert(relative);
         }
-        crate::scan::warn_skipped_non_utf8(skipped_non_utf8);
+        crate::scan::warn_skipped_non_utf8(walk.skipped_non_utf8);
+        if let Some(path) = unstable.first() {
+            return Err(unstable_path(path));
+        }
         self.cache.save(&self.root.join(STATE_DIR));
-        Ok(ScanObservation::Paths(observed))
-    }
-
-    fn observe_one_path(
-        &mut self,
-        abs_path: &Path,
-        relative: &str,
-        ignore_patterns: &[crate::ignore::IgnorePattern],
-    ) -> io::Result<PathObservation> {
-        // A path that vanishes at any point while being observed is gone.
-        let missing_if_vanished = |result: io::Result<PathObservation>| match result {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathObservation::Missing),
-            other => other,
-        };
-        let metadata = match fs::symlink_metadata(abs_path) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(PathObservation::Missing);
-            }
-            Err(err) => return Err(err),
-        };
-        if metadata.file_type().is_symlink() {
-            return missing_if_vanished((|| {
-                Ok(match crate::scan::read_supported_symlink(abs_path)? {
-                    Some(target) => PathObservation::Entry(Entry {
-                        path: relative.to_string(),
-                        kind: EntryKind::Symlink,
-                        content_hash: None,
-                        symlink_target: Some(target),
-                        size: 0,
-                        mode: None,
-                        meta: crate::entries::FileMeta::default(),
-                        version: placeholder_version(),
-                    }),
-                    None => PathObservation::Skip,
-                })
-            })());
-        }
-        if metadata.is_file() {
-            let cache = &mut self.cache;
-            return missing_if_vanished((|| {
-                let Some(observed) =
-                    crate::scan::observe_file_cached(abs_path, relative, metadata, true, cache)?
-                else {
-                    return Err(unstable_path(relative));
-                };
-                Ok(PathObservation::Entry(Entry {
-                    path: relative.to_string(),
-                    kind: EntryKind::File,
-                    content_hash: Some(observed.content_hash),
-                    symlink_target: None,
-                    size: observed.size,
-                    mode: observed.mode,
-                    meta: observed.meta,
-                    version: placeholder_version(),
-                }))
-            })());
-        }
-        if metadata.is_dir() {
-            let entry = Entry {
-                path: relative.to_string(),
-                kind: EntryKind::Dir,
-                content_hash: None,
-                symlink_target: None,
-                size: 0,
-                mode: mode(&metadata),
-                meta: crate::entries::FileMeta::of_dir(&metadata),
-                version: placeholder_version(),
-            };
-            let mut children = BTreeMap::new();
-            let mut unstable = BTreeSet::new();
-            let root = self.root.clone();
-            let cache = &mut self.cache;
-            return missing_if_vanished((|| {
-                let mut walk = crate::scan::ScanWalk {
-                    entries: &mut children,
-                    unstable: &mut unstable,
-                    cache,
-                    skipped_non_utf8: 0,
-                };
-                scan_dir(&root, abs_path, ignore_patterns, &mut walk)?;
-                crate::scan::warn_skipped_non_utf8(walk.skipped_non_utf8);
-                if let Some(path) = unstable.first() {
-                    return Err(unstable_path(path));
-                }
-                Ok(PathObservation::Dir { entry, children })
-            })());
-        }
-        Ok(PathObservation::Skip)
+        Ok(ScanObservation::Paths { roots, entries })
     }
 }
 
@@ -1669,56 +1605,6 @@ fn sanitize_remote_mode(mode: Option<u32>) -> Option<u32> {
     mode.map(|m| m & !0o6000)
 }
 
-fn validate_remote_path(path: &str) -> io::Result<()> {
-    use crate::ignore::should_ignore_component;
-
-    if path.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "remote path must not be empty",
-        ));
-    }
-    if path.contains('\0') || path.contains('\\') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid remote path {path:?}"),
-        ));
-    }
-
-    let mut components = path.split('/');
-    if components.any(|component| {
-        component.is_empty()
-            || component == "."
-            || component == ".."
-            || should_ignore_component(component)
-    }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid remote path {path:?}"),
-        ));
-    }
-
-    let path = Path::new(path);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::Prefix(_)
-                    | std::path::Component::RootDir
-                    | std::path::Component::CurDir
-                    | std::path::Component::ParentDir
-            )
-        })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid remote path {path:?}"),
-        ));
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,7 +1845,7 @@ mod tests {
             content_hash: None,
             symlink_target: None,
             size: 0,
-            mode: mode(&fs::metadata(tmp.path()).unwrap()),
+            mode: crate::scan::mode(&fs::metadata(tmp.path()).unwrap()),
             meta: crate::entries::FileMeta::default(),
             version: Version {
                 lamport: 10,
@@ -2007,6 +1893,108 @@ mod tests {
                 .keys()
                 .any(|path| path.starts_with(".Spotlight-V100"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_and_incremental_manifests_agree_on_exceptions_and_invalid_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join(".nolil"),
+            "build/\n!build/keep.txt\n/root-only\n!/.lil/private.key\n",
+        )
+        .unwrap();
+        let mut state = FolderState::new(root.to_owned(), "a".into()).unwrap();
+        for path in ["build", "root-only", "nested/root-only", r"bad\dir"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in [
+            "build/keep.txt",
+            "build/drop.txt",
+            "root-only/child",
+            "nested/root-only/child",
+            "nested/build",
+            r"bad\dir/item",
+            r"bad\name",
+            ".lil/private.key",
+        ] {
+            fs::write(root.join(path), path).unwrap();
+        }
+        let events = [
+            "build",
+            "root-only/child",
+            "nested/root-only/child",
+            "nested/build",
+            r"bad\name",
+            r"bad\dir/item",
+            ".lil/private.key",
+        ];
+        state
+            .apply_paths(events.map(|path| root.join(path)).to_vec())
+            .unwrap();
+        let expected = [
+            ".nolil",
+            "build/keep.txt",
+            "nested",
+            "nested/build",
+            "nested/root-only",
+            "nested/root-only/child",
+        ];
+        let stored = load_stored_entries(root).unwrap();
+        assert_eq!(
+            stored.keys().map(String::as_str).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(stored.values().all(|e| e.kind != EntryKind::Tombstone));
+        let hashes = (state.root_hash(), state.live_root_hash());
+        assert!(state.rescan().unwrap().is_empty());
+        assert_eq!(state.entries, stored);
+        assert_eq!(hashes, (state.root_hash(), state.live_root_hash()));
+        assert!(!state.should_accept_remote(&remote_entry(r"bad\name", EntryKind::File, 99)));
+        assert!(!state.should_accept_remote(&remote_entry("build/drop.txt", EntryKind::File, 99)));
+        assert!(!state.should_accept_remote(&remote_entry("other/build", EntryKind::Dir, 99)));
+        assert!(state.should_accept_remote(&remote_entry("other/build", EntryKind::File, 99)));
+        fs::remove_file(root.join("build/keep.txt")).unwrap();
+        state.apply_paths(vec![root.join("build")]).unwrap();
+        assert_eq!(
+            state.entry("build/keep.txt").unwrap().kind,
+            EntryKind::Tombstone
+        );
+        assert!(state.rescan().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_withdraws_a_legacy_invalid_name_without_sending_a_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = r"legacy\name";
+        let root = tmp.path().to_owned();
+        fs::write(root.join(path), "local").unwrap();
+        let mut state = FolderState::new(root.clone(), "node-a".into()).unwrap();
+        state.set_entry(path.into(), remote_entry(path, EntryKind::File, 7));
+        state.pending.index = true;
+        state.persist_pending().unwrap();
+        assert!(load_stored_entries(&root).unwrap().contains_key(path));
+        let mut restarted = FolderState::load_index(root.clone(), "node-a".into()).unwrap();
+        assert!(restarted.rescan().unwrap().is_empty());
+        assert!(load_stored_entries(&root).unwrap().is_empty());
+        assert_eq!(fs::read(root.join(path)).unwrap(), b"local");
+    }
+
+    #[test]
+    fn missed_ignore_file_event_invalidates_the_incremental_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("old"), "excluded").unwrap();
+        let mut state = FolderState::new(root.to_owned(), "node-a".into()).unwrap();
+        fs::write(root.join(".nolil"), "old\n").unwrap();
+        fs::write(root.join("other"), "included").unwrap();
+        state.apply_paths(vec![root.join("other")]).unwrap();
+        assert!(state.entry("old").is_none());
+        assert!(!state.should_accept_remote(&remote_entry("old", EntryKind::File, 100)));
+        assert_eq!(state.entry("other").unwrap().kind, EntryKind::File);
+        assert!(state.rescan().unwrap().is_empty());
     }
 
     #[test]

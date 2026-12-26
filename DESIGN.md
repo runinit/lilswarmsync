@@ -187,10 +187,29 @@ seeds every 30 s and key-joins any address that isn't this node or a known
 active member's endpoint; a responder the ledger marks removed is not
 re-added.
 
+## Path selection
+
+A full scan, an event scan and a receiver use the same portable path
+validation and ordered ignore rules. Built-in exclusions cannot be
+negated. An excluded directory can contain an included descendant. The
+tree represents that directory as an intermediate node with no directory
+entry. The receiver creates real parent directories on demand. The
+directory itself never contributes metadata or a deletion merely because
+a rule changed.
+
+Event scans observe each reported subtree and its visible ancestors. A
+changed rule set triggers a full scan even when the watcher only reported
+an unrelated file. A receiver installs a winning root `.nolil` before
+deciding which other entries to fetch, and withholds acknowledgements
+until that scan finishes. Missing ordinary objects leave the pull in
+error while verified siblings and other subtrees can still make progress.
+
 ## Applying Remote Changes
 
-A remote entry is applied only if its version beats the local index entry,
-and a live child cannot appear below a file, symlink or tombstone.
+A remote entry must beat the local index entry. A live child cannot be
+installed below a file or symlink. A deleted parent needs a winning
+directory version first, except when the directory itself is excluded
+and a re-included child is newer than the deletion.
 Before touching disk, the receiver checks that every parent of the path is a
 real directory (no symlink is ever written or deleted through), then
 compares what is on disk with the local index:

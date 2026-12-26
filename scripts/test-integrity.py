@@ -75,6 +75,30 @@ class IntegrityTests(unittest.TestCase):
     def flush(self):
         cli("flush", self.a, "--peers", "1", "--timeout-secs", "10")
 
+    def test_watch_exclusions_and_invalid_name_warning(self):
+        self.pair()
+        (self.a / "private").write_bytes(b"existing copy")
+        self.flush()
+        self.assertEqual((self.b / "private").read_bytes(), b"existing copy")
+        rules = b"private\nbuild/\n!build/keep.txt\n"
+        (self.a / ".nolil").write_bytes(rules)
+        self.flush()
+        self.assertEqual((self.b / ".nolil").read_bytes(), rules)
+        (self.a / "private").unlink()
+        (self.a / "build").mkdir()
+        (self.a / "build/drop.txt").write_bytes(b"local")
+        (self.a / "build/keep.txt").write_bytes(b"transfer")
+        invalid = r"bad\name"
+        (self.a / invalid).write_bytes(b"cannot transfer")
+        self.flush()
+        self.assertEqual((self.b / "build/keep.txt").read_bytes(), b"transfer")
+        self.assertEqual((self.b / "private").read_bytes(), b"existing copy")
+        self.assertFalse((self.a / "private").exists())
+        self.assertFalse((self.b / "build/drop.txt").exists())
+        self.assertFalse((self.b / invalid).exists())
+        self.assertEqual((self.a / invalid).read_bytes(), b"cannot transfer")
+        self.assertIn(r'skipping unsupported path "bad\\name"', (self.root / "a.log").read_text())
+
     def test_scan_error_cannot_acknowledge_an_old_root(self):
         self.pair("--poll", "--interval-ms", "300000")
         src, dst = self.a / "file", self.b / "file"

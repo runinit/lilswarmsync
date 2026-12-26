@@ -123,6 +123,18 @@ Swarm, root-to-root ownership and power cuts.
 
 ## F — Convergence and recovery
 
+**Local implementation complete, 2026-12-26. Next is G1.** The locked
+debug build passed 151 unit tests, one daemon lifecycle test, nine Linux
+integrity regressions and all 11 two-node smoke checks. Formatting,
+all-target Clippy with warnings denied and the whitespace check passed.
+Cargo audit reported zero vulnerabilities and the same five warnings as
+Phase E. The Linux commands above reproduce the checks.
+
+This is local evidence only. The upgrade changes the on-disk GC format.
+Upgrade peers together and keep old volumes offline. See [recovery
+instructions](README.md#recovering-a-stale-replica). Swarm acceptance
+and a writer checkpoint across partitions remain open.
+
 - [x] **F1 · P1 · Define subtree conflict semantics.** A v3 directory
   deletion with v4 child deletion removed a v6 child edit by generating
   a v7 tombstone. Resolve descendants before destructive pruning, retain
@@ -162,12 +174,20 @@ Swarm, root-to-root ownership and power cuts.
   existing copy, clean join, persisted exclusions and re-inclusion.
   A separate missing-object test checks partial progress in two
   directories, a named pull error and convergence after repair.
-- [ ] **F4 · P2 · Align scan, watch and receive rules.** A Unix name with
+- [x] **F4 · P2 · Align scan, watch and receive rules.** A Unix name with
   a backslash was advertised but rejected silently. The README example
   for `build/` and `!build/keep.txt` lost the exception during traversal.
   Unify path validation and ignore semantics, including directory-only
   rules and invalid names, and assert identical full and incremental
   manifests with useful warnings.
+
+  Full and event scans share the same file observation code. All three
+  paths use the same filename and ordered ignore checks. Directory-only
+  rules allow a regular file of the same name. Excluded parents of
+  included files are implicit. A newer exception can cross an old
+  directory tombstone, and a loopback test verifies it survives GC and
+  restart. Other checks cover identical full and event indexes, legacy
+  invalid paths, a missed rule event and the daemon warning on Unix.
 
 ## G — Handoff and operations
 

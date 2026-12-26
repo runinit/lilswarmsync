@@ -276,9 +276,8 @@ pub async fn reconcile_with_advertised_root(
         reconcile_node(&mut ctx, &prefix, remote_hash, &mut changes, &mut stack).await?;
     }
 
-    // Post-reconciliation sweep: for every tombstone we accepted, re-run
-    // tombstone_descendants so any entries that arrived concurrently (from
-    // another reconciliation or watcher event) are cleaned up too.
+    // Recheck the paths of accepted deletions for surviving local edits.
+    // The rule file already triggered a full rescan.
     let tombstoned: Vec<PathBuf> = {
         let s = state.read().await;
         changes
@@ -288,7 +287,7 @@ pub async fn reconcile_with_advertised_root(
             .filter(|c| {
                 c.new.kind == EntryKind::Tombstone
                     && c.path != crate::ignore::IGNORE_FILE_NAME
-                    && !s.has_non_dir_ancestor(&c.path)
+                    && !s.has_blocking_ancestor(&c.new)
             })
             .map(|c| s.root().join(&c.path))
             .collect()
@@ -1034,6 +1033,94 @@ mod tests {
         async fn rescan(&self) {
             self.state.write().await.rescan().unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_directory_tombstone_does_not_block_a_new_exception() {
+        use std::fs;
+        let a = TestNode::start(&[]).await;
+        let b = TestNode::start(&[]).await;
+        a.trust(&b).await;
+        b.trust(&a).await;
+        let from_a = b.client_for(&a).await;
+        let build = a.root.join("build");
+        fs::create_dir(&build).unwrap();
+        a.rescan().await;
+        b.pull(&from_a, &a).await;
+        fs::remove_dir(&build).unwrap();
+        a.rescan().await;
+        b.pull(&from_a, &a).await;
+        assert_eq!(
+            b.state.read().await.entry("build").unwrap().kind,
+            EntryKind::Tombstone
+        );
+
+        fs::write(a.root.join(".nolil"), "build/\n!build/keep.txt\n").unwrap();
+        fs::create_dir(&build).unwrap();
+        fs::write(build.join("keep.txt"), "new").unwrap();
+        a.rescan().await;
+        {
+            let state = a.state.read().await;
+            let mut child = state.entry("build/keep.txt").unwrap();
+            assert!(!state.has_blocking_ancestor(&child));
+            child.version = state.entry("build").unwrap().version;
+            assert!(state.has_blocking_ancestor(&child));
+        }
+        b.pull(&from_a, &a).await;
+        assert_eq!(b.read("build/keep.txt"), "new");
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+        for node in [&a, &b] {
+            assert_eq!(
+                node.state
+                    .write()
+                    .await
+                    .gc_tombstones_for_converged_root()
+                    .unwrap(),
+                1
+            );
+            *node.state.write().await =
+                FolderState::new(node.root.clone(), node.id.to_string()).unwrap();
+            assert_eq!(node.read("build/keep.txt"), "new");
+        }
+        b.rescan().await;
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ignore_exception_below_excluded_directory_round_trips() {
+        let a = TestNode::start(&[
+            (".nolil".into(), "build/\n!build/keep.txt\n".into()),
+            ("build/keep.txt".into(), "keep".into()),
+            ("build/omit.txt".into(), "omit".into()),
+            ("sub/build".into(), "file named build".into()),
+            (r"bad\name".into(), "local only".into()),
+        ])
+        .await;
+        let b = TestNode::start(&[]).await;
+        a.trust(&b).await;
+        b.trust(&a).await;
+        b.pull(&b.client_for(&a).await, &a).await;
+        assert_eq!(b.read("build/keep.txt"), "keep");
+        assert_eq!(b.read("sub/build"), "file named build");
+        assert!(!b.root.join("build/omit.txt").exists());
+        assert!(!b.root.join(r"bad\name").exists());
+        assert_eq!(a.read(r"bad\name"), "local only");
+        b.rescan().await;
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+        assert_eq!(
+            crate::state::load_stored_entries(&a.root).unwrap(),
+            crate::state::load_stored_entries(&b.root).unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

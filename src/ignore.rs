@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 pub(crate) const STATE_DIR: &str = ".lil";
 pub(crate) const IGNORE_FILE_NAME: &str = ".nolil";
@@ -18,7 +18,7 @@ const IGNORED_DIR_NAMES: &[&str] = &[
     "lost+found",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IgnorePattern {
     pattern: String,
     negated: bool,
@@ -76,55 +76,60 @@ pub(crate) fn parse_ignore_patterns(contents: &str) -> Vec<IgnorePattern> {
     patterns
 }
 
-pub(crate) fn matches_ignore_patterns(patterns: &[IgnorePattern], relative: &str) -> bool {
-    let mut ignored = false;
-    for pattern in patterns {
-        if matches_ignore_pattern(pattern, relative) {
-            ignored = !pattern.negated;
-        }
-    }
-    ignored
+/// One portable path contract for scans, event observations and the wire.
+/// Check the raw components before Path can normalize away dots or slashes.
+pub(crate) fn valid_sync_path(path: &str) -> bool {
+    !path.contains('\\')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|name| !matches!(name, "" | "." | "..") && !should_ignore_component(name))
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn matches_ignore_pattern(pattern: &IgnorePattern, relative: &str) -> bool {
-    let targets = if pattern.directory_only {
-        directory_candidates(relative)
-    } else {
-        vec![relative.to_string()]
-    };
+pub(crate) fn may_reinclude_children(patterns: &[IgnorePattern]) -> bool {
+    patterns.iter().any(|p| p.negated)
+}
 
-    for target in targets {
-        if pattern.anchored {
-            if glob_match(&pattern.pattern, &target) {
+/// Built-in exclusions are enforced separately by valid_sync_path and
+/// cannot be negated. The last matching user rule wins. An ancestor is
+/// always a directory, but the last component might only look like one.
+pub(crate) fn should_ignore(relative: &str, is_dir: bool, patterns: &[IgnorePattern]) -> bool {
+    if relative == IGNORE_FILE_NAME {
+        return false;
+    }
+    patterns
+        .iter()
+        .rev()
+        .find(|p| matches_ignore_pattern(p, relative, is_dir))
+        .is_some_and(|p| !p.negated)
+}
+
+fn matches_ignore_pattern(pattern: &IgnorePattern, mut path: &str, mut is_dir: bool) -> bool {
+    loop {
+        let parent = path.rsplit_once('/');
+        if !pattern.directory_only || is_dir {
+            let matches = if pattern.anchored {
+                glob_match(&pattern.pattern, path)
+            } else if pattern.has_slash {
+                path_suffix_candidates(path)
+                    .into_iter()
+                    .any(|suffix| glob_match(&pattern.pattern, suffix))
+            } else {
+                glob_match(&pattern.pattern, parent.map_or(path, |(_, name)| name))
+            };
+            if matches {
                 return true;
             }
-            continue;
         }
-
-        if pattern.has_slash {
-            for suffix in path_suffix_candidates(&target) {
-                if glob_match(&pattern.pattern, suffix) {
-                    return true;
-                }
-            }
-        } else {
-            for component in target.split('/') {
-                if glob_match(&pattern.pattern, component) {
-                    return true;
-                }
-            }
-        }
+        let Some((ancestor, _)) = parent else {
+            return false;
+        };
+        path = ancestor;
+        is_dir = true;
     }
-    false
-}
-
-fn directory_candidates(relative: &str) -> Vec<String> {
-    let parts: Vec<&str> = relative.split('/').collect();
-    let mut out = Vec::with_capacity(parts.len());
-    for i in 0..parts.len() {
-        out.push(parts[..=i].join("/"));
-    }
-    out
 }
 
 fn path_suffix_candidates(relative: &str) -> Vec<&str> {
@@ -164,17 +169,6 @@ fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
         b'?' => !text.is_empty() && text[0] != b'/' && glob_match_bytes(&pattern[1..], &text[1..]),
         ch => !text.is_empty() && ch == text[0] && glob_match_bytes(&pattern[1..], &text[1..]),
     }
-}
-
-pub(crate) fn should_ignore(relative: &str, ignore_patterns: &[IgnorePattern]) -> bool {
-    if relative == IGNORE_FILE_NAME {
-        return false;
-    }
-
-    Path::new(relative).components().any(|component| {
-        let name = component.as_os_str().to_string_lossy();
-        should_ignore_component(&name)
-    }) || matches_ignore_patterns(ignore_patterns, relative)
 }
 
 pub(crate) fn should_ignore_component(name: &str) -> bool {

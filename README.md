@@ -341,6 +341,13 @@ Supported syntax (gitignore-like):
 - `*`, `?`, `**` wildcards
 - leading `/` anchors to the root
 - trailing `/` matches directories only
+- the last matching rule wins, including matches on parent directories
+
+With the example above, a peer receives `build/keep.txt` and creates
+its parent as needed. The other contents and metadata of `build/` stay
+local. A regular file named `build` still syncs. Negations can require
+walking excluded directories to find matches, even on a full scan.
+They cannot re-include `.lil/` or built-in OS exclusions.
 
 The root `.nolil` file syncs. A receiver applies an updated rule file and
 rescans before accepting the other entries. Ignoring a path withdraws it
@@ -392,8 +399,9 @@ converged until the missing path is repaired or withdrawn and roots agree.
   is the directory's tree node itself (one hash per entry in a single
   message, roughly a few hundred thousand files per directory); past
   that, that directory fails to sync.
-- Filenames must be valid UTF-8. Non-UTF-8 names are skipped with a
-  warning, never renamed or mangled.
+- Filenames must be valid UTF-8 and cannot contain backslashes, even
+  on Unix. A scan warns and skips unsupported names. The files remain
+  local. Rename them to include them in the next sync.
 - Symlinks with absolute targets or targets containing `..` are not
   synced, and no path containing a `.lil` component is synced. FIFOs,
   sockets and device files are skipped.

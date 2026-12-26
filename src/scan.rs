@@ -9,7 +9,9 @@
 //! still misses the cache: ctime cannot be set from userspace.
 
 use crate::entries::{Entry, EntryKind, placeholder_version, validate_symlink_target};
-use crate::ignore::{IgnorePattern, load_ignore_patterns, should_ignore};
+use crate::ignore::{
+    IgnorePattern, load_ignore_patterns, may_reinclude_children, should_ignore, valid_sync_path,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -211,7 +213,22 @@ pub(crate) fn warn_skipped_non_utf8(skipped: usize) {
     }
 }
 
-pub(crate) fn scan_dir(
+pub(crate) fn scannable_path(relative: &str) -> bool {
+    if valid_sync_path(relative) {
+        return true;
+    }
+    if !relative
+        .split('/')
+        .any(crate::ignore::should_ignore_component)
+    {
+        tracing::warn!(
+            "skipping unsupported path {relative:?}, sync requires UTF-8 names without backslashes"
+        );
+    }
+    false
+}
+
+fn scan_dir(
     root: &Path,
     dir: &Path,
     ignore_patterns: &[IgnorePattern],
@@ -229,10 +246,10 @@ pub(crate) fn scan_dir(
             walk.skipped_non_utf8 += 1;
             continue;
         };
-        if should_ignore(&relative, ignore_patterns) {
+        if !scannable_path(&relative) {
             continue;
         }
-        let result = scan_child(root, &path, relative.clone(), ignore_patterns, walk);
+        let result = scan_child(root, &path, relative.clone(), ignore_patterns, walk, false);
         match result {
             Ok(()) => {}
             // The path vanished between listing and reading it (editor temp
@@ -250,14 +267,67 @@ pub(crate) fn scan_dir(
     Ok(())
 }
 
+fn directory_entry(path: String, metadata: &fs::Metadata) -> Entry {
+    Entry {
+        path,
+        kind: EntryKind::Dir,
+        content_hash: None,
+        symlink_target: None,
+        size: 0,
+        mode: mode(metadata),
+        meta: crate::entries::FileMeta::of_dir(metadata),
+        version: placeholder_version(),
+    }
+}
+
+/// An event may name only a leaf in a newly created subtree. Record
+/// visible parent directories without walking their unrelated siblings.
+pub(crate) fn scan_event(
+    root: &Path,
+    path: &Path,
+    relative: &str,
+    patterns: &[IgnorePattern],
+    walk: &mut ScanWalk<'_>,
+) -> io::Result<()> {
+    let mut current = relative;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        if !walk.entries.contains_key(parent) && !should_ignore(parent, true, patterns) {
+            let metadata = fs::symlink_metadata(root.join(parent))?;
+            if !metadata.is_dir() {
+                return Err(io::Error::other(format!(
+                    "event parent changed: {parent:?}"
+                )));
+            }
+            walk.entries.insert(
+                parent.to_owned(),
+                directory_entry(parent.to_owned(), &metadata),
+            );
+        }
+        current = parent;
+    }
+    match scan_child(root, path, relative.to_owned(), patterns, walk, true) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 fn scan_child(
     root: &Path,
     path: &Path,
     relative: String,
     ignore_patterns: &[IgnorePattern],
     walk: &mut ScanWalk,
+    wait_for_recent: bool,
 ) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
+    if should_ignore(&relative, metadata.is_dir(), ignore_patterns) {
+        // An excluded directory can still contain an explicit exception.
+        // Its own metadata stays local, and receivers create parents on demand.
+        if metadata.is_dir() && may_reinclude_children(ignore_patterns) {
+            scan_dir(root, path, ignore_patterns, walk)?;
+        }
+        return Ok(());
+    }
     if metadata.file_type().is_symlink() {
         if let Some(target) = read_supported_symlink(path)? {
             walk.entries.insert(
@@ -277,24 +347,13 @@ fn scan_child(
         return Ok(());
     }
 
-    let file_mode = mode(&metadata);
     if metadata.is_dir() {
-        walk.entries.insert(
-            relative.clone(),
-            Entry {
-                path: relative,
-                kind: EntryKind::Dir,
-                content_hash: None,
-                symlink_target: None,
-                size: 0,
-                mode: file_mode,
-                meta: crate::entries::FileMeta::of_dir(&metadata),
-                version: placeholder_version(),
-            },
-        );
+        walk.entries
+            .insert(relative.clone(), directory_entry(relative, &metadata));
         scan_dir(root, path, ignore_patterns, walk)?;
     } else if metadata.is_file() {
-        let Some(observed) = observe_file_cached(path, &relative, metadata, false, walk.cache)?
+        let Some(observed) =
+            observe_file_cached(path, &relative, metadata, wait_for_recent, walk.cache)?
         else {
             tracing::debug!("file still changing; skipping {relative}");
             walk.unstable.insert(relative);
