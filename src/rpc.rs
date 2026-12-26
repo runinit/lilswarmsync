@@ -134,6 +134,7 @@ pub struct RpcClient {
     identity: Arc<Identity>,
     addresses: AddressBook,
     pool: Arc<ConnPool>,
+    status: Option<Arc<crate::live::StatusState>>,
 }
 
 impl RpcClient {
@@ -142,7 +143,13 @@ impl RpcClient {
             identity,
             addresses,
             pool: Arc::new(ConnPool::default()),
+            status: None,
         }
+    }
+
+    pub fn with_status(mut self, status: Arc<crate::live::StatusState>) -> Self {
+        self.status = Some(status);
+        self
     }
 
     pub async fn get_root(&self, peer: NodeId) -> io::Result<([u8; 32], [u8; 32], u64)> {
@@ -156,7 +163,12 @@ impl RpcClient {
                 state_root,
                 live_root,
                 lamport,
-            } if actual == request_id => Ok((state_root, live_root, lamport)),
+            } if actual == request_id => {
+                if let Some(status) = &self.status {
+                    status.note_root(peer, state_root, live_root, lamport, true);
+                }
+                Ok((state_root, live_root, lamport))
+            }
             ResponseMessage::Error {
                 request_id: actual,
                 message,

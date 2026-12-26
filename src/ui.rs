@@ -1,16 +1,12 @@
 //! Terminal output: the live status view, change/peer/state log helpers, and
 //! the `StateSnapshot` and `StatusState` types shared with the daemon.
 
-use crate::endpoints::AddressBook;
-use crate::group::{GroupState, MemberStatus};
 use crate::identity::NodeId;
 pub use crate::live::StatusState;
 use crate::message::GossipMessage;
 use crate::state::{Change, FolderState, hex};
 use std::io::{self, Write};
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
 
 #[derive(Clone)]
 pub struct StateSnapshot {
@@ -37,87 +33,41 @@ impl StateSnapshot {
     }
 }
 
-pub async fn status_view_loop(
-    state: Arc<RwLock<FolderState>>,
-    group: Arc<RwLock<GroupState>>,
-    root_reports: Arc<RwLock<crate::daemon::RootReports>>,
-    address_book: AddressBook,
-    status: Arc<StatusState>,
-    local_origin: String,
-) {
-    let frames = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
-    let mut tick = 0usize;
+pub async fn status_view_loop(shared: crate::daemon::DaemonShared, info: crate::live::DaemonInfo) {
     loop {
-        render_status_view(
-            &state,
-            &group,
-            &root_reports,
-            &address_book,
-            &status,
-            &local_origin,
-            frames[tick % frames.len()],
-        )
-        .await;
-        tick = tick.wrapping_add(1);
+        let status = crate::live::collect(&shared, &info).await;
+        let nodes = shared.state.read().await.tree().nodes.len();
+        print!("\x1b[2J\x1b[H");
+        println!(
+            "lilswarmsync {}  {}",
+            short_id(&shared.local_origin),
+            if status.degraded { "degraded" } else { "ready" }
+        );
+        println!("root {}  nodes {nodes}\n", status.state_root);
+        let now = crate::live::unix_ms();
+        for peer in &status.peers {
+            let color = match peer.state.as_str() {
+                "synced" => 32,
+                "syncing" | "waiting" | "out of sync" => 33,
+                _ => 31,
+            };
+            let label = peer.name.as_deref().unwrap_or(&peer.id);
+            let seen = peer
+                .last_seen_ms
+                .map(|ms| format!("{} ago", crate::live::format_age(now.saturating_sub(ms))))
+                .unwrap_or_else(|| "never".into());
+            println!(
+                "\x1b[{color}m{:<14}\x1b[0m {}  seen {seen}",
+                peer.state,
+                truncate_label(label)
+            );
+        }
+        if status.peers.is_empty() {
+            println!("no peers");
+        }
+        let _ = io::stdout().flush();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-}
-
-pub async fn render_status_view(
-    state: &Arc<RwLock<FolderState>>,
-    group: &Arc<RwLock<GroupState>>,
-    root_reports: &Arc<RwLock<crate::daemon::RootReports>>,
-    address_book: &AddressBook,
-    status: &StatusState,
-    local_origin: &str,
-    spinner: &str,
-) {
-    let local = {
-        let state = state.read().await;
-        StateSnapshot::from_state(&state)
-    };
-    let members = group.read().await.members();
-    let reports = root_reports.read().await;
-    let addresses = address_book.read().await;
-    let syncing_peer = status.current_sync();
-
-    print!("\x1b[2J\x1b[H");
-    println!("lilswarmsync {}", short_id(local_origin));
-    println!(
-        "root {}  entries {}",
-        hex(local.state_root),
-        local.state_nodes
-    );
-    println!();
-
-    let mut shown = 0usize;
-    for member in members
-        .iter()
-        .filter(|member| member.id != local_origin)
-        .filter(|member| member.status == MemberStatus::Active)
-    {
-        shown += 1;
-        let peer = member.id.parse::<NodeId>().ok();
-        let online = peer.is_some_and(|peer| addresses.contains_key(&peer));
-        let is_syncing = peer.is_some_and(|peer| syncing_peer == Some(peer));
-        let synced = local.ready && reports.is_synced(&member.id, &local);
-        let label = peer
-            .and_then(|p| addresses.get(&p))
-            .and_then(|info| info.name.as_deref())
-            .unwrap_or(&member.id);
-        let status_text = if !online {
-            "\x1b[31moffline\x1b[0m  ".to_string()
-        } else if is_syncing || !synced {
-            format!("\x1b[33msyncing\x1b[0m {spinner}")
-        } else {
-            "\x1b[32msynced\x1b[0m   ".to_string()
-        };
-        println!("{} {}", status_text, truncate_label(label));
-    }
-    if shown == 0 {
-        println!("no peers");
-    }
-    let _ = io::stdout().flush();
 }
 
 pub fn print_start(

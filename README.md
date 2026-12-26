@@ -9,8 +9,8 @@ Noise-encrypted TCP) and adds what a Swarm cluster needs:
 
 - delta transfers, so edits to large files send only the changed chunks
 - ownership and mtime sync, for containers that run as non-root users
-- a local control socket with `flush` and `wait` barriers, so tasks can move
-  between nodes without losing recent writes
+- a local control socket with `flush` and `wait --checkpoint` to verify
+  the writer's last confirmed tree before a task moves
 - group-key joining, so nodes admit each other without invite tickets
 
 Its wire protocol is **not compatible** with lilsync; the two refuse each
@@ -134,12 +134,17 @@ lilswarmsync watch /data --group-key-file group.key --seed host1:7420 --seed hos
 # or: LILSWARMSYNC_GROUP_KEY_FILE=... LILSWARMSYNC_SEEDS=tasks.lilswarmsync_lilswarmsync:7420
 ```
 
-Every node with the same key admits every other key holder. Seeds are
-re-resolved every 30 s and every address is tried, so a Swarm DNS name such
-as `tasks.<service>` finds all tasks. Joining is a mutual proof: each side
-MACs the key over both node IDs, and the joiner checks the responder's proof
-before trusting its member list. Nodes that start together converge, because
-member lists merge by Lamport clock. Invite tickets still work alongside.
+**Give every node a seed list that resolves to every other node.** On
+Swarm use `tasks.<stack>_<service>:7420` and verify the task addresses
+from inside each container. A service VIP, a chain or a shared seed
+that resolves to a single host can spread all member IDs while leaving
+peers without direct addresses. Allow TCP between every pair. With all
+nodes up, run `lilswarmsync wait /data` on each one to check the full group.
+
+Nodes re-resolve seeds every 30 s and skip their own and known active
+addresses. Each side proves it knows the key over both node IDs. The
+joiner checks the responder's proof before merging its member list by
+Lamport clock. Invite tickets still work alongside.
 
 A node removed with `lilswarmsync remove` stays removed: key joins from its
 node ID are refused, and the seed loop does not re-add it. Only an invite
@@ -239,6 +244,7 @@ State is stored inside the synced folder under `.lil/`:
 | `entries.bin` | Persisted entry index (survives restarts) |
 | `lamport` | Persisted Lamport clock |
 | `gc-watermark.bin` | Persisted tombstone garbage-collection watermark |
+| `status.json` | Disposable snapshot of daemon activity and peer health |
 | `control.sock` | Local control socket (ping, flush, wait, wait_checkpoint, rescan, status, stop) |
 
 ## Adding a Second Node
@@ -290,11 +296,17 @@ set with `LILSWARMSYNC_NAME`, which lets a Swarm stack use
 `{{.Node.Hostname}}`.
 
 - `start` forks into the background; logs go to `<folder>/.lil/sync.log`.
-- `status` is read-only. With a running daemon it also shows uptime, port,
-  the sync in progress, and per peer: state (`synced`, `syncing`,
-  `out of sync`, or `waiting` for a first root report), the peer's
-  announced Lamport clock, when it was last heard from, and the result of
-  the last sync with it.
+- `status` is read-only. `ROUTE` shows whether a candidate address is
+  known, `SEEN` shows the last authenticated contact and `ROOT AGE` shows
+  how old the last root report is. `synced` requires a known route, recent
+  contact and matching state and live roots. Contact and root reports
+  expire independently after 150 seconds. A failed barrier probe stays
+  visible until a direct root request succeeds. Run `wait` without
+  `--peers` to check all active peers again.
+- Health is `degraded` while the local index is unverified or any active
+  peer lacks a route, is unconfirmed, stale, syncing or otherwise out of
+  sync. Check the expected membership separately. A ready node can be
+  alone, and a recent report is no guarantee of current reachability.
 - `watch` runs in the foreground; logs go to the terminal.
 - `--status` (watch only) shows a live colour peer-status view instead of log lines.
 - `--name` sets a human-readable label shared with peers while the daemon runs.
@@ -316,20 +328,20 @@ set with `LILSWARMSYNC_NAME`, which lets a Swarm stack use
 
 ## Networking
 
-Peers find each other in two steps, both over plain TCP:
+Peers find each other over authenticated, encrypted TCP connections.
 
-- **Bootstrap**: a join ticket carries the inviter's addresses, so the
-  joining node knows where to connect with no discovery protocol involved.
+- **Bootstrap**: a join ticket carries the inviter's addresses. Group-key
+  joining uses the full seed list described above.
 - **Refresh**: every node periodically gossips its listen port and interface
   addresses to the other members over the encrypted RPC channel, and each
   receiver also records the address it actually saw the sender connect from.
   Last known addresses are persisted in `.lil/endpoints.json` and reused
   across restarts.
 
-This means lilswarmsync works unchanged across a LAN, a Tailscale tailnet, or any
-routed network — no multicast/mDNS required. If every peer changes all of its
-addresses while the group is fully offline, they can no longer find each
-other; issue a fresh invite from one node to re-bootstrap.
+Each node advertises only its own endpoints. If addresses change while
+the group is offline, refresh the seeds or use fresh invites for the
+missing connections. Check every node for `no route` or `probe failed`
+before relying on the group.
 
 ## Recovering a stale replica
 

@@ -40,6 +40,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 python3 scripts/test-integrity.py
+python3 scripts/test-handoff.py
 bash scripts/smoke-two-nodes.sh
 cargo audit
 ```
@@ -123,7 +124,7 @@ Swarm, root-to-root ownership and power cuts.
 
 ## F — Convergence and recovery
 
-**Local implementation complete, 2026-12-26. Next is G1.** The locked
+**Local implementation complete, 2026-12-26.** The locked
 debug build passed 151 unit tests, one daemon lifecycle test, nine Linux
 integrity regressions and all 11 two-node smoke checks. Formatting,
 all-target Clippy with warnings denied and the whitespace check passed.
@@ -191,6 +192,19 @@ and a writer checkpoint across partitions remain open.
 
 ## G — Handoff and operations
 
+**Local implementation complete, 2026-12-26. Next is H1.** The locked
+debug build passed 156 unit tests, two daemon lifecycle tests, nine
+Linux integrity tests, five handoff and routing tests and all 11 smoke
+checks. Formatting, all-target Clippy with warnings denied and the
+branch whitespace check passed. Cargo audit reported zero vulnerabilities
+and the same five warnings recorded under E. The Linux commands above
+include the new multi-node suite, now also configured in CI.
+
+Use [the Swarm test guide](deploy/swarm/TESTING.md) with disposable
+volumes and the same build on every node. Hosted CI, container builds,
+Swarm DNS, task IP changes, ownership and power-loss tests remain
+unverified. A loopback port change exercises endpoint replacement only.
+
 - [x] **G1 · P1 · Require a writer checkpoint.** With four fully connected
   nodes at v1, C/D stopped, A flushed v2 to B with `--peers 1`. After
   switching the running pair, C matched D at v1 and plain wait passed.
@@ -216,12 +230,19 @@ and a writer checkpoint across partitions remain open.
   the folder after PID cleanup during one parallel run. Keeping a duplicate
   descriptor open reproduced the failure deterministically. Explicit unlock
   after cleanup passed that regression and the parallel suite.
-- [ ] **G3 · P2 · Distinguish membership, routing and freshness.** Four
-  nodes sharing one seed learned all IDs without a full address mesh.
-  A chain timed out at one of three matches. Test single, chained and
-  exhaustive seeds, address changes and stale reports. Introduce verified
-  routes or document the full-seed requirement. Show last contact and
-  degraded status independently of address presence or an old root.
+- [x] **G3 · P2 · Distinguish membership, routing and freshness.** Four
+  nodes learned all IDs with one common seed and with a chain. In both
+  cases an edge node matched one of three peers and reported two missing
+  routes. Seeding every pair gave three matches from every node. Documented
+  the full-seed requirement. Nodes still advertise only their own endpoints.
+
+  Status separates known addresses, last contact, last root and failed
+  probes. A stopped peer kept its saved endpoint but failed a direct
+  probe. Restarting the same ID on a new port restored a successful
+  barrier and transferred the expected bytes. Tests cover delayed
+  announcements, stale snapshots, clock rollback and the independent
+  150-second limit on GC announcements. A direct probe can clear a
+  failure in status without providing a GC acknowledgement.
 
 ## H — Algorithm and load work from source inspection
 

@@ -222,6 +222,7 @@ fn peer_publish_marker(members: &[MemberEntry]) -> Vec<PeerPublishMarker> {
 
 #[derive(Clone, Copy)]
 pub struct RootReport {
+    received: Instant,
     pub state_root: [u8; 32],
     pub live_root: [u8; 32],
     pub lamport: u64,
@@ -233,10 +234,6 @@ pub struct RootReports {
 }
 
 impl RootReports {
-    pub fn get(&self, origin: &str) -> Option<&RootReport> {
-        self.reports.get(origin)
-    }
-
     pub fn update(&mut self, origin: String, report: RootReport) {
         let apply = self
             .reports
@@ -249,15 +246,9 @@ impl RootReports {
 
     pub fn all_active_match(&self, local_root: [u8; 32], active_peer_ids: &[String]) -> bool {
         active_peer_ids.iter().all(|id| {
-            self.reports
-                .get(id)
-                .is_some_and(|report| report.state_root == local_root)
-        })
-    }
-
-    pub fn is_synced(&self, peer: &str, local: &StateSnapshot) -> bool {
-        self.reports.get(peer).is_some_and(|report| {
-            report.state_root == local.state_root && report.live_root == local.live_root
+            self.reports.get(id).is_some_and(|report| {
+                report.received.elapsed() < live::FRESH_FOR && report.state_root == local_root
+            })
         })
     }
 }
@@ -360,7 +351,8 @@ pub async fn run_sync(
     )
     .await?;
     endpoints::save_port(&state_dir, rpc_port)?;
-    let rpc_client = RpcClient::new(Arc::clone(&identity), Arc::clone(&address_book));
+    let rpc_client = RpcClient::new(Arc::clone(&identity), Arc::clone(&address_book))
+        .with_status(Arc::clone(&status_state));
     if let Some(key) = &group_key {
         tracing::info!("group key loaded; {} seed(s)", opts.seed.len());
         if !opts.seed.is_empty() {
@@ -432,16 +424,9 @@ pub async fn run_sync(
     tokio::spawn(live::writer_loop(shared.clone(), daemon_info.clone()));
     // Take the gate before accepting requests or running the event loop.
     let initial_gate = Arc::clone(&shared.reconcile_gate).lock_owned().await;
-    crate::control::spawn(shared.clone(), Arc::new(daemon_info));
+    crate::control::spawn(shared.clone(), Arc::new(daemon_info.clone()));
     if status {
-        tokio::spawn(status_view_loop(
-            Arc::clone(&state),
-            Arc::clone(&group),
-            Arc::clone(&root_reports),
-            Arc::clone(&address_book),
-            Arc::clone(&status_state),
-            local_origin.clone(),
-        ));
+        tokio::spawn(status_view_loop(shared.clone(), daemon_info));
     }
     {
         let shared = shared.clone();
@@ -507,6 +492,7 @@ pub async fn run_sync(
             Some(event) = rpc_event_rx.recv() => {
                 match event {
                     rpc::RpcEvent::PeerJoined { peer } => {
+                        shared.status.note_seen(peer);
                         tracing::info!("peer joined {peer}");
                         publish_peers(&rpc_client, Arc::clone(&group), &local_origin).await;
                         publish_endpoints(
@@ -1119,7 +1105,16 @@ async fn handle_announcement(
         StateSnapshot::from_state(&state)
     };
     print_remote_message(&message, &local);
-    record_root_report(Arc::clone(&shared.root_reports), &message).await;
+    if let Some((origin, report)) = root_report_from_message(&message) {
+        shared.status.note_root(
+            peer,
+            report.state_root,
+            report.live_root,
+            report.lamport,
+            false,
+        );
+        shared.root_reports.write().await.update(origin, report);
+    }
     match &message {
         GossipMessage::Endpoints {
             listen_port,
@@ -1211,13 +1206,6 @@ async fn merge_remote_gc_watermark(
     Ok(Some(StateSnapshot::from_state(&state)))
 }
 
-async fn record_root_report(root_reports: Arc<RwLock<RootReports>>, message: &GossipMessage) {
-    let Some((origin, report)) = root_report_from_message(message) else {
-        return;
-    };
-    root_reports.write().await.update(origin, report);
-}
-
 fn root_report_from_message(message: &GossipMessage) -> Option<(String, RootReport)> {
     match message {
         GossipMessage::SyncState {
@@ -1236,6 +1224,7 @@ fn root_report_from_message(message: &GossipMessage) -> Option<(String, RootRepo
         } => Some((
             origin.clone(),
             RootReport {
+                received: Instant::now(),
                 state_root: *state_root,
                 live_root: *live_root,
                 lamport: *lamport,
@@ -1273,6 +1262,15 @@ pub async fn maybe_gc_tombstones(
         if !state.is_ready() || state.root_hash() != local_root {
             return;
         }
+        // A long wait for the writer can outlive a report or a membership
+        // change. Check current evidence at the point of collection.
+        let members = group.read().await;
+        let reports = root_reports.read().await;
+        if !reports.all_active_match(local_root, &members.active_peer_ids()) {
+            return;
+        }
+        drop(reports);
+        drop(members);
         let pruned = match state.gc_tombstones_for_converged_root() {
             Ok(pruned) => pruned,
             Err(err) => {
@@ -1504,6 +1502,37 @@ mod tests {
     use super::*;
     use crate::state::FolderState;
     use std::fs;
+
+    #[test]
+    fn stale_reports_do_not_authorize_tombstone_collection() {
+        let peers = vec!["peer".to_owned()];
+        let mut reports = RootReports::default();
+        let report = RootReport {
+            received: Instant::now() - live::FRESH_FOR,
+            state_root: [1; 32],
+            live_root: [2; 32],
+            lamport: 5,
+        };
+        reports.update(peers[0].clone(), report);
+        assert!(!reports.all_active_match(report.state_root, &peers));
+        reports.update(
+            peers[0].clone(),
+            RootReport {
+                received: Instant::now(),
+                lamport: 4,
+                ..report
+            },
+        );
+        assert!(!reports.all_active_match(report.state_root, &peers));
+        reports.update(
+            peers[0].clone(),
+            RootReport {
+                received: Instant::now(),
+                ..report
+            },
+        );
+        assert!(reports.all_active_match(report.state_root, &peers));
+    }
 
     #[test]
     fn probe_coalescer_keeps_only_the_latest_root_per_peer() {

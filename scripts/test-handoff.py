@@ -46,7 +46,7 @@ class Handoff(unittest.TestCase):
         folder = self.root / node
         folder.mkdir(exist_ok=True)
         args = [BINARY, "watch", folder, "--poll", "--interval-ms", "300000",
-                "--group-key-file", self.key, "--name", node, *extra]
+                "--group-key-file", self.key, "--name", node, "--announce-interval-secs", "1", *extra]
         for seed in seeds:
             args.extend(["--seed", f"127.0.0.1:{self.status(seed)['port']}"])
         log = self.root / f"{node}.log"
@@ -82,6 +82,62 @@ class Handoff(unittest.TestCase):
             self.assertGreaterEqual(len(set(response["matched"])), peers)
         return response
 
+    def partial_routes(self, seeds, edge):
+        for node, targets in zip("abcd", seeds):
+            self.start(node, targets)
+        self.eventually(lambda: all(len(self.status(n)["peers"]) == 3 for n in "abcd"))
+        self.barrier("wait", edge, 1)
+        result = self.barrier("wait", edge, 3, timeout=3, success=False)
+        status = self.status(edge)
+        missing = [p for p in status["peers"] if not p.get("endpoint")]
+        self.assertEqual(len(missing), 2, status)
+        self.assertTrue(status["degraded"])
+        for peer in missing:
+            self.assertEqual(peer["state"], "no route")
+            self.assertIn(peer["id"], result["lagging"])
+        self.assertEqual(len(result["matched"]), 1, result)
+        self.eventually(lambda: "no route" in subprocess.check_output(
+            [BINARY, "status", self.root / edge], env=ENV, timeout=5, text=True))
+
+    def test_one_common_seed(self):
+        self.partial_routes(("", "a", "a", "a"), "b")
+
+    def test_chain(self):
+        self.partial_routes(("", "a", "b", "c"), "a")
+
+    def test_route_failure_and_port_change(self):
+        self.start("a")
+        self.start("b", "a")
+        self.barrier("wait", "a", 1)
+        old = self.status("b")["port"]
+        self.eventually(lambda: self.status("a")["peers"][0].get("endpoint"))
+        peer = self.status("a")["peers"][0]
+        # Select the replacement while the old port is still in use.
+        with socket.socket() as reservation:
+            reservation.bind(("0.0.0.0", 0))
+            replacement = reservation.getsockname()[1]
+            self.stop("b")
+            self.barrier("wait", "a", 1, timeout=1, success=False)
+            disconnected = self.status("a")
+        self.assertTrue(disconnected["degraded"])
+        last = disconnected["peers"][0]
+        self.assertEqual(last["endpoint"], peer["endpoint"])
+        self.assertIn("last_seen_ms", last)
+        self.assertEqual(last["state"], "probe failed")
+        self.start("b", "a", "--port", str(replacement))
+        port = self.status("b")["port"]
+        self.assertNotEqual(old, port)
+        self.assertEqual(port, replacement)
+        self.eventually(lambda: self.status("a")["peers"][0]["endpoint"].endswith(f":{port}"))
+        (self.root / "a/moved").write_bytes(b"after restart")
+        self.barrier("flush", "a", 1)
+        self.assertEqual((self.root / "b/moved").read_bytes(), b"after restart")
+        self.eventually(lambda: not self.status("a")["degraded"])
+        current = self.status("a")
+        self.assertFalse(current["degraded"])
+        self.assertEqual(current["peers"][0]["id"], peer["id"])
+        self.assertEqual(current["peers"][0]["state"], "synced")
+
     def test_checkpoint_survives_gc_and_rejects_bad_requests(self):
         for node, seeds in zip("abc", ("", "a", "ab")):
             self.start(node, seeds)
@@ -114,6 +170,11 @@ class Handoff(unittest.TestCase):
         initial = self.barrier("flush", "a", 3)
         for node in "abcd":
             self.barrier("wait", node, 3)
+            self.eventually(lambda: not self.status(node)["degraded"])
+            status = self.status(node)
+            self.assertFalse(status["degraded"], status)
+            self.assertTrue(all(p["state"] == "synced" and p["endpoint"] and p["last_seen_ms"]
+                                for p in status["peers"]))
             self.assertEqual((self.root / node / "records").read_bytes(), b"1\n")
         for node in "cd":
             self.stop(node)

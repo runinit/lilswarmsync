@@ -48,24 +48,27 @@ Each daemon listens on a stable TCP port: set with `--port` or picked freely
 on first run, then persisted in `.lil/port` and reused so previously shared
 endpoints stay valid across restarts.
 
-Peers learn each other's addresses in two ways, both over TCP:
+Peers bootstrap direct TCP connections and refresh their own addresses.
 
-- **Ticket bootstrap**: a join ticket embeds the issuer's `host:port`
-  endpoints, so the joiner can connect with no prior state.
+- **Bootstrap**: a ticket embeds its issuer's `host:port` endpoints.
+  Group-key joining resolves the configured seeds and records the address
+  of each authenticated responder.
 - **Endpoint gossip**: each daemon periodically announces its listen port and
   interface addresses to active members via an `Endpoints` message. The
   receiver stores the advertised endpoints and puts the connection's observed
-  source address (paired with the advertised port) first, since that address
-  is known to be routable from here.
+  source address (paired with the advertised port) first. This is a
+  candidate for the return connection. Routing can be asymmetric.
 
 Learned endpoints are persisted in `.lil/endpoints.json`. When connecting,
 a node tries each candidate endpoint in order; the Noise handshake pins the
 expected node identity, so a stale or wrong address fails closed. Endpoints
 may be DNS names; they are resolved at dial time.
 
-If a peer has no known working address, RPCs to it time out instead of
-falling back to a relay. If every member changes all of its addresses while
-the group is offline, the group must re-bootstrap with a fresh invite.
+Member lists carry IDs without routes. Endpoint announcements describe
+only their sender. A shared seed or a chain can distribute the entire
+ledger without providing direct connections between the other members.
+For group-key deployments, configure seeds covering all tasks on every
+node. A DNS name is sufficient if it resolves to every task address.
 
 ## Sync Tree
 
@@ -185,6 +188,17 @@ Older daemons reject the new verb. New daemons reject extra fields on
 ordinary wait. There is no peer protocol change or automatic fallback.
 Upgrade every participant because older peers can answer before startup
 verification. A successful barrier grants no writer lease.
+
+Control status, the terminal view and the local snapshot use the same
+peer states. Each active peer has a candidate address, last contact and
+last root receipt when available. A direct `GetRoot` response can update
+the status report and clear a failed barrier probe. A lower-clock
+announcement refreshes contact alone. Peer lists and endpoint messages
+also leave the root age unchanged. Contact and reports expire after
+150 seconds, allowing two missed default heartbeats plus 30 seconds.
+The CLI recalculates ages on read. A daemon with an unverified index or
+any active peer outside `synced` reports `degraded: true`. A barrier
+always polls again even when the display is healthy.
 
 For background shutdown, the CLI connects to the folder socket before
 reading the PID and sends the request on that same connection. The
@@ -317,8 +331,12 @@ every 2 s, so a `remove` takes effect (and is broadcast) without a restart.
 
 ## Tombstone Garbage Collection
 
-After active peers report matching state roots, GC removes tombstones
-from the index and Merkle trees. Before the smaller index is published,
+GC requires a matching state root announcement from every active peer
+received less than 150 seconds ago on the local monotonic clock. Direct
+probe results used for status and barriers cannot authorize collection.
+The daemon rechecks membership and report freshness after taking the
+state write lock, then removes tombstones from the index and Merkle
+trees. Before the smaller index is published,
 one atomic write to `.lil/gc-watermark.bin` records both the per-origin
 watermark and the highest collected version for each deleted path.
 A peer watermark also records the local tombstones it causes to be pruned.
@@ -356,7 +374,7 @@ All state lives in `<sync-folder>/.lil/`:
 | `lamport` | persisted Lamport clock |
 | `scan-cache-v3.bin` | optional local hashes bound to verified file metadata |
 | `gc-watermark.bin` | per-origin GC watermark and local deletion versions by path |
-| `status.json` | live daemon snapshot for `lilswarmsync status`: current sync, each peer's last announced root and Lamport, last contact and last sync outcome; rewritten on change (checked every second), removed on shutdown, and ignored unless its writer pid is running |
+| `status.json` | Live daemon snapshot with readiness, degraded status, sync activity, peer routes, root reports, contact and sync outcomes. Checked every second, rewritten on change and removed on shutdown. |
 
 ### `peers.json` Schema
 
@@ -418,10 +436,10 @@ the unmaintained bincode 1.x.
 
 Peers cannot sync unless they can open TCP connections to each other's
 persisted or gossiped addresses. This is an intentional trade-off after
-removing relay and NAT traversal support. A group whose members all change
-every address while fully offline cannot heal itself and needs a fresh
-invite; a single still-valid address anywhere in the group is enough to
-re-propagate current endpoints to everyone.
+removing relay and NAT traversal support. When all addresses change
+offline, refresh the seed list or reconnect missing pairs with fresh
+invites. Verify the expected member list and an all-peer barrier from
+each node. A saved address may be unreachable or have a new owner.
 
 ### Authorization Drift
 

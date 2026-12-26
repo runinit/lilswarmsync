@@ -73,13 +73,30 @@ Within a minute or two, on each node:
 
 ```bash
 docker ps --filter name=lilswarmsync        # STATUS shows (healthy)
+task=$(docker ps -q -f name=lilswarmsync_lilswarmsync)
+docker exec "$task" getent hosts tasks.lilswarmsync_lilswarmsync
 lilswarmsync() { docker exec "$(docker ps -q -f name=lilswarmsync_lilswarmsync)" lilswarmsync "$@"; }
 lilswarmsync peers /data                    # every node listed as Active
+lilswarmsync wait /data --timeout-secs 60   # require every other task in matched
 lilswarmsync status /data                   # every peer "synced", same root
 ```
 
 (The shell function runs the CLI inside the local task; use it for every
 command below.)
+
+Check the DNS answers against **every task's overlay address**. A
+service VIP or a single seed host can leave peers with the complete
+member list and no direct route to each other. Check the expected IDs
+on every node before accepting the all-peer wait. For three nodes,
+each must return two distinct matches. Docker health checks only
+require a response to `ping`.
+
+If health is `degraded`, compare `ROUTE`, `SEEN` and `ROOT AGE`.
+For `no route`, check task DNS and the seed list. For `probe failed`,
+check peer readiness, the current address and TCP 7420 between the
+affected tasks. A saved endpoint can outlive its task. Contact and
+root reports expire after 150 seconds. Once repaired, repeat the
+all-peer wait on every node and confirm healthy status.
 
 On a **pre-filled** volume the daemon answers `ping` while its first
 full scan runs. The 60 s healthcheck start period covers process start
@@ -111,9 +128,9 @@ answer, and a drained node blocks them.
 
 | # | Scenario | Steps | Expected |
 |---|---|---|---|
-| 1 | Cold start | Deploy on empty folders | All nodes Active and healthy within ~1 min; `.lil/endpoints.json` has overlay addresses only, no `172.18.x.x` |
+| 1 | Cold start | Deploy on empty folders and run the checks in section 5 from every task | Every expected ID is active, every peer has a reachable overlay address and every all-peer wait succeeds |
 | 2 | Non-root app | Run a container as uid 1000 mounting `/var/lib/lilvol/app1`; create files with modes 0600 and 0755, `touch -d 2022-01-01` one, `chown 1001:1001` another | `stat -c '%u:%g %a %Y'` matches on all nodes, including the chown-only change; `lilswarmsync dump-state /data` shows `owner` and `mtime_ms` |
-| 3 | Task restart, new IP | `docker rm -f` the task on node 2; write a file on node 1 while it is down; when it is back run `lilswarmsync wait /data --peers 1 --timeout-secs 30` on node 2 | Same node ID as before; `wait` exits 0; the file is there |
+| 3 | Task restart, new IP | Record node 2's ID and address. Remove its task with `docker rm -f`, write a file on node 1 during the outage and repeat section 5 after restart | Same ID, updated route on the other nodes, all peers match and the new bytes are present. If the IP stayed the same, address change remains untested |
 | 4 | Large file delta | Create a 256 MB file, then a 2 GB file; after each syncs, overwrite 64 KB in the middle (`dd if=/dev/urandom of=F bs=64k count=1 seek=100 conv=notrunc`) | Same `sha256sum` everywhere; log shows `delta path=... fetched=` far below the size; no `falling back to full` |
 | 5 | Concurrent edit | Write different content to the same file on nodes 1 and 2 at the same time | All nodes converge on one winner (higher version). A `<name>.conflict-<time>.<ext>` copy appears **only if** the losing edit was not yet indexed when the winner arrived; if both edits were already indexed, the loser is simply overwritten — that is expected, not a failure. Never run the same app writable on two nodes at once |
 | 6 | Partition | Block TCP 7420 between node 3 and the others for 2 min (iptables in the task's network namespace, or `docker network disconnect`); edit and delete files on both sides; restore | All converge after healing. Edit-vs-delete is decided by version: an edit made after the delete's version survives, an older edit does not — either outcome is correct if all nodes agree. Also replace a directory while its child gets a higher version on the other side. Verify the replacement and the child's bytes under a sibling conflict directory after rescanning. During the partition `flush --peers 1` on node 1 succeeds and plain `flush` times out listing node 3 |

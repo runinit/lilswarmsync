@@ -347,7 +347,10 @@ async fn barrier(
                 "waited_ms": waited_ms,
             });
         }
-        if expired {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining <= POLL_INTERVAL {
+            tokio::time::sleep(remaining).await;
+            let waited_ms = started.elapsed().as_millis() as u64;
             let error = if !unchanged {
                 "timed out: state or membership changed during peer checks".to_string()
             } else if !round.on_checkpoint() {
@@ -371,8 +374,7 @@ async fn barrier(
                 "waited_ms": waited_ms,
             });
         }
-        tokio::time::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())))
-            .await;
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -414,6 +416,8 @@ async fn probe(
             {
                 crate::daemon::reconcile_reported_root(shared, peer, state, live, lamport);
             }
+        } else {
+            shared.status.probe_failed(peer);
         }
         lagging.push(peer.to_string());
     }

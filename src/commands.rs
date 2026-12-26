@@ -223,6 +223,10 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
             None => "idle".to_string(),
         };
         println!("activity  {activity}");
+        println!(
+            "health    {}",
+            if live.degraded { "degraded" } else { "ready" }
+        );
     }
     println!();
 
@@ -235,6 +239,8 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
             state: String::new(),
             lamport: "-".to_string(),
             seen: "-".to_string(),
+            root_age: "-".to_string(),
+            route: "-",
             last_sync: "-".to_string(),
             error: None,
         };
@@ -249,10 +255,18 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
             row.lamport = lamport.to_string();
         } else if member.status == MemberStatus::Removed {
             row.state = "removed".to_string();
-        } else if let (Some(live), Some(peer)) = (&live, peer_live) {
-            row.state = live::peer_state(live, peer).to_string();
+        } else if let Some(peer) = peer_live {
+            row.state = peer.state.clone();
+            row.route = if peer.endpoint.is_some() {
+                "known"
+            } else {
+                "missing"
+            };
             if let Some(report) = &peer.report {
                 row.lamport = report.lamport.to_string();
+                if report.received_at_ms != 0 {
+                    row.root_age = live::format_age(now.saturating_sub(report.received_at_ms));
+                }
             }
             if let Some(seen) = peer.last_seen_ms {
                 row.seen = format!("{} ago", live::format_age(now.saturating_sub(seen)));
@@ -294,7 +308,9 @@ struct StatusRow {
     name: String,
     state: String,
     lamport: String,
+    route: &'static str,
     seen: String,
+    root_age: String,
     last_sync: String,
     error: Option<String>,
 }
@@ -312,15 +328,16 @@ fn print_status_rows(rows: &[StatusRow]) {
     let state_w = width("STATE", |r| &r.state);
     let lamport_w = width("LAMPORT", |r| &r.lamport);
     let seen_w = width("SEEN", |r| &r.seen);
+    let root_w = width("ROOT AGE", |r| &r.root_age);
     println!(
-        "  {:id_w$}  {:name_w$}  {:state_w$}  {:>lamport_w$}  {:seen_w$}  LAST SYNC",
-        "PEER", "NAME", "STATE", "LAMPORT", "SEEN"
+        "  {:id_w$}  {:name_w$}  {:state_w$}  {:>lamport_w$}  {:7}  {:seen_w$}  {:root_w$}  LAST SYNC",
+        "PEER", "NAME", "STATE", "LAMPORT", "ROUTE", "SEEN", "ROOT AGE"
     );
     for row in rows {
         let name: String = row.name.chars().take(name_w).collect();
         println!(
-            "  {:id_w$}  {:name_w$}  {:state_w$}  {:>lamport_w$}  {:seen_w$}  {}",
-            row.id, name, row.state, row.lamport, row.seen, row.last_sync
+            "  {:id_w$}  {:name_w$}  {:state_w$}  {:>lamport_w$}  {:7}  {:seen_w$}  {:root_w$}  {}",
+            row.id, name, row.state, row.lamport, row.route, row.seen, row.root_age, row.last_sync
         );
         if let Some(error) = &row.error {
             let error: String = error.chars().take(160).collect();

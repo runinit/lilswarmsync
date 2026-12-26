@@ -7,6 +7,8 @@
 #
 # Deploying the stack as "lilswarmsync" names the service lilswarmsync_lilswarmsync,
 # so tasks.lilswarmsync_lilswarmsync resolves to every task's overlay address.
+# Each node needs all task addresses. A service VIP or one seed host can
+# spread the member list while leaving peers without direct routes.
 # Deployed under another stack name, change LILSWARMSYNC_SEEDS to match
 # (a seed that does not resolve is logged as a warning).
 # Check from inside a task with: getent hosts tasks.lilswarmsync_lilswarmsync

@@ -21,11 +21,15 @@ pub const STATUS_FILE: &str = "status.json";
 
 /// How often the daemon refreshes `status.json` (only written on change).
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
+/// Allow two missed 60-second heartbeats plus scheduling jitter.
+pub(crate) const FRESH_FOR: Duration = Duration::from_secs(150);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveStatus {
     #[serde(default)]
     pub ready: bool,
+    #[serde(default)]
+    pub degraded: bool,
     pub pid: u32,
     pub started_at_ms: u64,
     pub port: u16,
@@ -50,10 +54,16 @@ pub struct SyncingNow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerLive {
     pub id: String,
-    /// Latest root the peer announced.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_failed_ms: Option<u64>,
+    /// Latest authenticated root received by announcement or direct probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<PeerReport>,
-    /// When the daemon last received any announcement from the peer.
+    /// Last authenticated contact, including non-root announcements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_ms: Option<u64>,
     /// Outcome of the last sync this daemon ran against the peer.
@@ -65,6 +75,8 @@ pub struct PeerLive {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerReport {
+    #[serde(default)]
+    pub received_at_ms: u64,
     pub lamport: u64,
     pub state_root: String,
     pub live_root: String,
@@ -88,6 +100,8 @@ pub struct StatusState {
 struct StatusInner {
     current_sync: Option<(NodeId, u64)>,
     last_seen: HashMap<NodeId, u64>,
+    reports: HashMap<NodeId, PeerReport>,
+    failed_probes: HashMap<NodeId, u64>,
     last_sync: HashMap<NodeId, SyncOutcome>,
 }
 
@@ -107,8 +121,43 @@ impl StatusState {
         }
     }
 
-    pub fn current_sync(&self) -> Option<NodeId> {
-        self.lock().current_sync.map(|(peer, _)| peer)
+    /// Status is observational. Direct probes must not supply the
+    /// announcement evidence used to collect tombstones.
+    pub fn note_root(
+        &self,
+        peer: NodeId,
+        state: [u8; 32],
+        live: [u8; 32],
+        lamport: u64,
+        direct: bool,
+    ) {
+        let mut inner = self.lock();
+        let now = unix_ms();
+        inner.last_seen.insert(peer, now);
+        if direct {
+            inner.failed_probes.remove(&peer);
+        } else if inner
+            .reports
+            .get(&peer)
+            .is_some_and(|r| lamport < r.lamport)
+        {
+            // An out-of-order announcement proves contact, but says
+            // nothing about the freshness of the newer root.
+            return;
+        }
+        inner.reports.insert(
+            peer,
+            PeerReport {
+                received_at_ms: now,
+                state_root: hex(state),
+                live_root: hex(live),
+                lamport,
+            },
+        );
+    }
+
+    pub fn probe_failed(&self, peer: NodeId) {
+        self.lock().failed_probes.insert(peer, unix_ms());
     }
 
     pub fn note_seen(&self, peer: NodeId) {
@@ -163,7 +212,6 @@ pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonI
         )
     };
     let members = shared.group.read().await.members();
-    let reports = shared.root_reports.read().await;
     let addresses = shared.address_book.read().await;
     let activity = shared.status.lock().clone();
 
@@ -175,11 +223,12 @@ pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonI
             let id = member.id.parse::<NodeId>().ok();
             PeerLive {
                 id: member.id.clone(),
-                report: reports.get(&member.id).map(|report| PeerReport {
-                    lamport: report.lamport,
-                    state_root: hex(report.state_root),
-                    live_root: hex(report.live_root),
-                }),
+                state: String::new(),
+                name: id
+                    .and_then(|id| addresses.get(&id))
+                    .and_then(|info| info.name.clone()),
+                report: id.and_then(|id| activity.reports.get(&id).cloned()),
+                probe_failed_ms: id.and_then(|id| activity.failed_probes.get(&id).copied()),
                 last_seen_ms: id.and_then(|id| activity.last_seen.get(&id).copied()),
                 last_sync: id.and_then(|id| activity.last_sync.get(&id).cloned()),
                 endpoint: id
@@ -189,8 +238,9 @@ pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonI
         })
         .collect();
 
-    LiveStatus {
+    let mut status = LiveStatus {
         ready,
+        degraded: !ready,
         pid: std::process::id(),
         started_at_ms: info.started_at_ms,
         port: info.port,
@@ -204,7 +254,9 @@ pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonI
             since_ms,
         }),
         peers,
-    }
+    };
+    status.refresh_health(unix_ms());
+    status
 }
 
 /// Write without fsync: the file is rewritten often and is worthless after
@@ -226,7 +278,8 @@ pub fn remove_status_file(state_dir: &Path) {
 /// left behind by another (dead or replaced) process is ignored.
 pub fn read_status(state_dir: &Path, pid: i32) -> Option<LiveStatus> {
     let bytes = fs::read(state_dir.join(STATUS_FILE)).ok()?;
-    let status: LiveStatus = serde_json::from_slice(&bytes).ok()?;
+    let mut status: LiveStatus = serde_json::from_slice(&bytes).ok()?;
+    status.refresh_health(unix_ms());
     (i64::from(status.pid) == i64::from(pid)).then_some(status)
 }
 
@@ -237,25 +290,61 @@ pub fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Peer state as shown by `status`.
-pub fn peer_state(status: &LiveStatus, peer: &PeerLive) -> &'static str {
-    if !status.ready {
+impl LiveStatus {
+    /// Re-evaluate on read, too. An old snapshot must age even if the
+    /// status writer is stuck or has not yet published its next tick.
+    fn refresh_health(&mut self, now: u64) {
+        self.degraded = !self.ready;
+        for peer in &mut self.peers {
+            let syncing = self.syncing.as_ref().is_some_and(|s| s.peer == peer.id);
+            let state = peer_state(
+                peer,
+                self.ready,
+                syncing,
+                &self.state_root,
+                &self.live_root,
+                now,
+            );
+            self.degraded |= state != "synced";
+            peer.state = state.into();
+        }
+    }
+}
+
+fn peer_state(
+    peer: &PeerLive,
+    ready: bool,
+    syncing: bool,
+    state: &str,
+    live: &str,
+    now: u64,
+) -> &'static str {
+    let fresh = |at| {
+        now.checked_sub(at)
+            .is_some_and(|age| Duration::from_millis(age) < FRESH_FOR)
+    };
+    if peer.endpoint.is_none() {
+        return "no route";
+    }
+    if peer.probe_failed_ms.is_some() {
+        return "probe failed";
+    }
+    let Some(seen) = peer.last_seen_ms else {
+        return "unconfirmed";
+    };
+    if !fresh(seen) {
+        return "stale contact";
+    }
+    if !ready {
         return "waiting";
     }
-    if status
-        .syncing
-        .as_ref()
-        .is_some_and(|syncing| syncing.peer == peer.id)
-    {
+    if syncing {
         return "syncing";
     }
     match &peer.report {
         None => "waiting",
-        Some(report)
-            if report.state_root == status.state_root && report.live_root == status.live_root =>
-        {
-            "synced"
-        }
+        Some(report) if !fresh(report.received_at_ms) => "stale root",
+        Some(report) if report.state_root == state && report.live_root == live => "synced",
         Some(_) => "out of sync",
     }
 }
@@ -289,6 +378,7 @@ mod tests {
     fn sample() -> LiveStatus {
         LiveStatus {
             ready: true,
+            degraded: true,
             pid: 42,
             started_at_ms: 1,
             port: 4000,
@@ -300,6 +390,9 @@ mod tests {
             syncing: None,
             peers: vec![PeerLive {
                 id: "p1".into(),
+                name: None,
+                state: "no route".into(),
+                probe_failed_ms: None,
                 report: None,
                 last_seen_ms: None,
                 last_sync: None,
@@ -321,26 +414,94 @@ mod tests {
     }
 
     #[test]
-    fn peer_state_reflects_roots_and_activity() {
+    fn stale_snapshot_cannot_keep_a_peer_synced() {
+        let tmp = tempfile::tempdir().unwrap();
         let mut status = sample();
-        let mut peer = status.peers[0].clone();
-        assert_eq!(peer_state(&status, &peer), "waiting");
-
+        let peer = &mut status.peers[0];
+        peer.endpoint = Some("127.0.0.1:1".into());
+        peer.last_seen_ms = Some(1);
         peer.report = Some(PeerReport {
+            received_at_ms: 1,
+            lamport: 7,
+            state_root: status.state_root.clone(),
+            live_root: status.live_root.clone(),
+        });
+        status.refresh_health(1);
+        assert!(!status.degraded);
+        write_status(&tmp.path().join(STATUS_FILE), &status).unwrap();
+        let aged = read_status(tmp.path(), 42).unwrap();
+        assert!(aged.degraded);
+        assert_eq!(aged.peers[0].state, "stale contact");
+    }
+
+    #[test]
+    fn old_announcements_only_refresh_contact() {
+        let status = StatusState::default();
+        let peer = NodeId::from_bytes([1; 32]);
+        status.note_root(peer, [2; 32], [3; 32], 7, true);
+        status.probe_failed(peer);
+        let previous = {
+            let mut inner = status.lock();
+            inner.last_seen.insert(peer, 1);
+            let report = inner.reports.get_mut(&peer).unwrap();
+            report.received_at_ms = 1;
+            report.clone()
+        };
+        status.note_root(peer, [4; 32], [5; 32], 6, false);
+        {
+            let inner = status.lock();
+            assert!(inner.last_seen[&peer] > 1);
+            assert_eq!(inner.reports[&peer], previous);
+            assert!(inner.failed_probes.contains_key(&peer));
+        }
+        // A heartbeat can confirm the same version, but only a direct
+        // response confirms that outbound probes work again.
+        status.note_root(peer, [2; 32], [3; 32], 7, false);
+        assert!(status.lock().reports[&peer].received_at_ms > 1);
+        assert!(status.lock().failed_probes.contains_key(&peer));
+        status.note_root(peer, [2; 32], [3; 32], 7, true);
+        assert!(!status.lock().failed_probes.contains_key(&peer));
+    }
+
+    #[test]
+    fn contact_route_and_report_age_are_independent() {
+        let mut status = sample();
+        let now = 1_000_000;
+        let check = |s: &mut LiveStatus, when, expected: &str| {
+            s.refresh_health(when);
+            assert_eq!(s.peers[0].state, expected);
+            assert_eq!(s.degraded, expected != "synced");
+        };
+        check(&mut status, now, "no route");
+        status.peers[0].endpoint = Some("127.0.0.1:1".into());
+        check(&mut status, now, "unconfirmed");
+        status.peers[0].last_seen_ms = Some(now);
+        check(&mut status, now, "waiting");
+        status.peers[0].report = Some(PeerReport {
+            received_at_ms: now,
             lamport: 7,
             state_root: "aa".into(),
             live_root: "bb".into(),
         });
-        assert_eq!(peer_state(&status, &peer), "synced");
-
-        peer.report.as_mut().unwrap().live_root = "cc".into();
-        assert_eq!(peer_state(&status, &peer), "out of sync");
-
+        check(&mut status, now, "synced");
+        check(&mut status, now - 1, "stale contact");
+        let later = now + FRESH_FOR.as_millis() as u64;
+        check(&mut status, later, "stale contact");
+        status.peers[0].last_seen_ms = Some(later);
+        check(&mut status, later, "stale root");
+        let report = status.peers[0].report.as_mut().unwrap();
+        report.received_at_ms = later;
+        report.live_root = "cc".into();
+        check(&mut status, later, "out of sync");
         status.syncing = Some(SyncingNow {
             peer: "p1".into(),
-            since_ms: 0,
+            since_ms: later,
         });
-        assert_eq!(peer_state(&status, &peer), "syncing");
+        check(&mut status, later, "syncing");
+        status.peers[0].probe_failed_ms = Some(later);
+        check(&mut status, later, "probe failed");
+        status.peers[0].endpoint = None;
+        check(&mut status, later, "no route");
     }
 
     #[test]
