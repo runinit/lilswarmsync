@@ -21,7 +21,7 @@ pub const INVITES_FILE: &str = "invites.json";
 pub const PID_FILE: &str = "daemon.pid";
 
 pub struct DaemonGuard {
-    _lock: fs::File,
+    lock: fs::File,
     pid_path: Option<std::path::PathBuf>,
     pid: String,
 }
@@ -39,7 +39,7 @@ impl DaemonGuard {
             None
         };
         Ok(Self {
-            _lock: lock,
+            lock,
             pid_path,
             pid,
         })
@@ -54,6 +54,12 @@ impl Drop for DaemonGuard {
             // Remove our PID while still holding the lock, before a replacement
             // daemon can acquire it and publish its own PID.
             let _ = fs::remove_file(path);
+        }
+        // Closing this descriptor alone leaves the lock held if a concurrent
+        // process spawn inherited a duplicate and has not reached exec yet.
+        #[cfg(unix)]
+        if let Err(err) = self.lock.unlock() {
+            tracing::warn!("failed to release daemon lock: {err}");
         }
     }
 }
@@ -597,24 +603,18 @@ pub fn stop_cmd(_state_dir: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub fn acquire_daemon_lock(state_dir: &Path) -> io::Result<fs::File> {
-    use std::os::fd::AsRawFd;
-
     let lock_path = state_dir.join("daemon.lock");
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)?;
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::other(
-                "another lilswarmsync instance is already running on this folder",
-            ));
+    file.try_lock().map_err(|err| match err {
+        fs::TryLockError::WouldBlock => {
+            io::Error::other("another lilswarmsync instance is already running on this folder")
         }
-        return Err(err);
-    }
+        fs::TryLockError::Error(err) => err,
+    })?;
     Ok(file)
 }
 
@@ -785,6 +785,9 @@ mod tests {
         assert!(DaemonGuard::acquire(&state_dir, true).is_err());
         assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid);
 
+        // A concurrent process spawn can temporarily inherit this file
+        // description. Model that lifetime without relying on fork timing.
+        let _inherited = first.lock.try_clone().unwrap();
         drop(first);
         assert!(!pid_path.exists());
         let replacement = DaemonGuard::acquire(&state_dir, true).unwrap();

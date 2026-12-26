@@ -104,9 +104,11 @@ observed on disposable local nodes unless marked as inspection.
   daemon stopped the wrong volume. Verify control socket or lock ownership
   and process lifetime, keep PID cleanup under the owning lock and test
   two simultaneous folders and a replacement process.
-- [ ] **G2a · Lock lifetime.** The daemon guard test failed to reacquire
-  the folder after PID cleanup during one parallel run. Check the lifetime
-  of duplicate descriptors across guard shutdown.
+- [x] **G2a · Lock lifetime.** The daemon guard test failed to reacquire
+  the folder after PID cleanup during one parallel run. Keeping a duplicate
+  descriptor open reproduced the failure deterministically. Explicit unlock
+  after cleanup passed that regression and the parallel suite. This leaves
+  G2's separate stale PID problem open.
 - [ ] **G3 · P2 · Distinguish membership, routing and freshness.** Four
   nodes sharing one seed learned all IDs without a full address mesh.
   A chain timed out at one of three matches. Test single, chained and
