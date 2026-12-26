@@ -138,6 +138,14 @@ File content is streamed in encrypted chunks. The sender transmits exactly
 the size announced in its header, even if the file changes underneath it.
 The receiver verifies the BLAKE3 hash before installing a downloaded object.
 
+Reconciliation schedules up to eight fetches at once. A batch contains
+up to 256 files with a 64 MiB staging budget. Reserve twice each file's
+logical size for a shared download and private copies. A file that cannot
+fit this allowance runs alone using its original staging file, provided
+the volume reports enough available bytes. The estimate excludes index
+writes, allocation overhead and concurrent users. Actual write, flush and
+sync failures still fail the pull. Independent downloads can finish.
+
 The server bounds every connection: the handshake and identity exchange
 share a 10 s deadline, the identity payload is capped at 1 KiB, requests
 from peers not in the ledger are capped at 4 KiB, idle connections close

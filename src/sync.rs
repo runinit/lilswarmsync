@@ -6,17 +6,20 @@ use crate::identity::NodeId;
 use crate::message::TreeHint;
 use crate::protocol::{PAGE_ROWS, PageRequest, Section};
 use crate::rpc::{LegacyPage, PageReply, RpcClient};
-use crate::state::{Change, EntryKind, FolderState, TreeNode, entry_hash, hex, tree_node_hash};
+use crate::state::{
+    Change, Entry, EntryKind, FolderState, TreeNode, entry_hash, hex, tree_node_hash,
+};
 use crate::tree::{NodeHasher, display_prefix};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use tokio::sync::{Notify, RwLock, Semaphore};
+use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinSet;
 
 pub const MAX_CONCURRENT_FETCHES: usize = 8;
+const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct RemoteRoot {
     pub state_root: [u8; 32],
@@ -27,6 +30,8 @@ pub struct RemoteRoot {
 
 #[derive(Clone, Default)]
 pub struct DownloadCoordinator {
+    #[cfg(test)]
+    space_limit: Option<u64>,
     active: Arc<Mutex<HashMap<[u8; 32], Arc<DownloadSlot>>>>,
 }
 
@@ -506,6 +511,9 @@ async fn apply_ignore_file(
         let hash = entry
             .content_hash
             .ok_or_else(|| io::Error::other("missing .nolil hash"))?;
+        if entry.size > ctx.downloads.available(ctx.state.read().await.root())? {
+            return Err(io::Error::other("insufficient staging space for .nolil"));
+        }
         let received = fetch_object_once(
             ctx.downloads.clone(),
             ctx.rpc.clone(),
@@ -517,13 +525,13 @@ async fn apply_ignore_file(
         )
         .await?
         .ok_or_else(|| io::Error::other(".nolil transfer still in progress"))?;
-        Some(received.into_path())
+        Some(received)
     } else {
         None
     };
     {
         let mut state = ctx.state.write().await;
-        let applied = state.apply_remote_entries(vec![(entry, tmp)])?;
+        let applied = state.apply_remote_entries(vec![(entry, tmp.map(RecvTmp::into_path))])?;
         if applied.is_empty() {
             return Ok(());
         }
@@ -621,77 +629,133 @@ async fn apply_page(
         });
     }
 
-    // Phase 2: apply non-file entries immediately; download file entries in parallel.
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
-    let mut join_set: JoinSet<io::Result<(crate::state::Entry, Option<RecvTmp>)>> = JoinSet::new();
-
-    let mut non_file_batch: Vec<(crate::state::Entry, Option<PathBuf>)> = Vec::new();
-    for entry in to_apply {
-        if entry.kind == EntryKind::File {
-            let content_hash = entry.content_hash.ok_or_else(|| {
-                io::Error::other(format!("remote file {} has no content hash", entry.path))
-            })?;
-            let rpc = ctx.rpc.clone();
-            let state = Arc::clone(ctx.state);
-            let downloads = ctx.downloads.clone();
-            let peer = ctx.peer;
-            let sem = Arc::clone(&sem);
-            let expected_size = entry.size;
-            join_set.spawn(async move {
-                let _permit = sem.acquire().await.map_err(io::Error::other)?;
-                let tmp_path = fetch_object_once(
-                    downloads,
-                    rpc,
-                    state,
-                    peer,
-                    content_hash,
-                    expected_size,
-                    &entry,
-                )
-                .await
-                .map_err(|err| {
-                    io::Error::new(err.kind(), format!("download {:?}: {err}", entry.path))
-                })?;
-                Ok((entry, tmp_path))
+    let (files, others): (Vec<_>, Vec<_>) = to_apply
+        .into_iter()
+        .partition(|e| e.kind == EntryKind::File);
+    if !others.is_empty() {
+        install_batch(
+            ctx.state,
+            others.into_iter().map(|e| (e, None)).collect(),
+            changes,
+        )
+        .await?;
+    }
+    let mut files = files.into_iter();
+    while let Some(first) = files.as_slice().first() {
+        let available = ctx.downloads.available(ctx.state.read().await.root())?;
+        let count = staging_count(files.as_slice(), available);
+        if count == 0 {
+            ctx.incomplete.get_or_insert_with(|| {
+                io::Error::other(format!(
+                    "insufficient staging space for {:?}: need {} bytes, {available} available",
+                    first.path, first.size
+                ))
             });
-        } else {
-            non_file_batch.push((entry, None));
+            files.next();
+            continue;
         }
-    }
-    if !non_file_batch.is_empty() {
-        let mut state = ctx.state.write().await;
-        for change in state.apply_remote_entries(non_file_batch)? {
-            log_applied(&change);
-            changes.push(change);
-        }
-    }
-
-    // Phase 3: collect file entries as their downloads complete, then apply
-    // them in one batch (one tree update and one index save per node).
-    // An unavailable object leaves the pull incomplete. Finish independent
-    // downloads in this directory and in the rest of the Merkle walk.
-    let mut file_batch: Vec<(crate::state::Entry, RecvTmp)> = Vec::new();
-    while let Some(result) = join_set.join_next().await {
-        match result.map_err(io::Error::other)? {
-            Ok((entry, Some(tmp))) => file_batch.push((entry, tmp)),
-            Ok((_, None)) => {}
-            Err(err) => {
-                ctx.incomplete.get_or_insert(err);
+        let mut jobs = JoinSet::new();
+        let mut batch = Vec::with_capacity(count);
+        let mut pending = files.by_ref().take(count);
+        loop {
+            // A completed but uncollected job occupies a slot too.
+            while jobs.len() < MAX_CONCURRENT_FETCHES {
+                let Some(entry) = pending.next() else { break };
+                let rpc = ctx.rpc.clone();
+                let state = Arc::clone(ctx.state);
+                let downloads = ctx.downloads.clone();
+                let peer = ctx.peer;
+                jobs.spawn(async move {
+                    let hash = entry.content_hash.ok_or_else(|| {
+                        io::Error::other(format!("remote file {} has no content hash", entry.path))
+                    })?;
+                    let tmp =
+                        fetch_object_once(downloads, rpc, state, peer, hash, entry.size, &entry)
+                            .await
+                            .map_err(|err| {
+                                io::Error::new(
+                                    err.kind(),
+                                    format!("download {:?}: {err}", entry.path),
+                                )
+                            })?;
+                    Ok::<_, io::Error>((entry, tmp))
+                });
+            }
+            let Some(result) = jobs.join_next().await else {
+                break;
+            };
+            match result.map_err(io::Error::other)? {
+                Ok((entry, Some(tmp))) => batch.push((entry, Some(tmp))),
+                Ok((_, None)) => {}
+                Err(err) => {
+                    ctx.incomplete.get_or_insert(err);
+                }
             }
         }
-    }
-    if !file_batch.is_empty() {
-        let file_batch = file_batch
-            .into_iter()
-            .map(|(entry, tmp)| (entry, Some(tmp.into_path())))
-            .collect();
-        let mut state = ctx.state.write().await;
-        for change in state.apply_remote_entries(file_batch)? {
-            log_applied(&change);
-            changes.push(change);
+        if !batch.is_empty() {
+            install_batch(ctx.state, batch, changes).await?;
         }
     }
+    Ok(())
+}
 
+// Account for both a shared download and an independent copy per target.
+// A file larger than the normal budget runs alone, so it can take the
+// original file without making a second copy. Recheck space each batch.
+fn staging_count(files: &[Entry], available: u64) -> usize {
+    let mut remaining = available.min(MAX_STAGED_BYTES);
+    let mut count = 0;
+    for file in files.iter().take(PAGE_ROWS) {
+        if file.size > remaining / 2 {
+            if count == 0 && file.size <= available {
+                return 1;
+            }
+            break;
+        }
+        remaining -= file.size * 2;
+        count += 1;
+    }
+    count
+}
+
+impl DownloadCoordinator {
+    fn available(&self, root: &std::path::Path) -> io::Result<u64> {
+        #[cfg(test)]
+        if let Some(limit) = self.space_limit {
+            return Ok(limit);
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let path =
+            std::ffi::CString::new(root.join(crate::ignore::STATE_DIR).as_os_str().as_bytes())?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: the path is NUL-terminated and the buffer is initialized
+        // by statvfs on success. Errors leave it unread.
+        let stats = unsafe {
+            if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            stats.assume_init()
+        };
+        #[allow(clippy::unnecessary_cast)]
+        Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+    }
+}
+
+async fn install_batch(
+    state: &RwLock<FolderState>,
+    batch: Vec<(Entry, Option<RecvTmp>)>,
+    changes: &mut Vec<Change>,
+) -> io::Result<()> {
+    // Keep ownership guards armed across the final cancellation point.
+    let mut state = state.write().await;
+    let batch = batch
+        .into_iter()
+        .map(|(entry, tmp)| (entry, tmp.map(RecvTmp::into_path)))
+        .collect();
+    for change in state.apply_remote_entries(batch)? {
+        log_applied(&change);
+        changes.push(change);
+    }
     Ok(())
 }
 
@@ -752,13 +816,19 @@ async fn fetch_object_once(
         return Ok(None);
     }
 
-    let own_tmp = RecvTmp::new(state.read().await.tmp_recv_path(entry));
-    match downloads.take_if_sole(content_hash, slot) {
-        // Nobody else can claim this download any more: move it.
-        Some(shared) => tokio::fs::rename(&shared, own_tmp.path()).await?,
-        None => materialize_shared_object(&shared_tmp_path, own_tmp.path()).await?,
+    if let Some(shared) = downloads.take_if_sole(content_hash, slot) {
+        return Ok(Some(RecvTmp::new(shared)));
     }
-    Ok(Some(own_tmp))
+    // The blocking task owns both guards. If its caller is cancelled,
+    // the copy cannot finish after cleanup and recreate a receive file.
+    let own_tmp = RecvTmp::new(state.read().await.tmp_recv_path(entry));
+    tokio::task::spawn_blocking(move || {
+        materialize_shared_object(&shared_tmp_path, own_tmp.path())?;
+        drop(lease);
+        Ok(Some(own_tmp))
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// A received object waiting to be installed. The file is deleted when the
@@ -839,15 +909,12 @@ async fn download_object(
         .await
 }
 
-async fn materialize_shared_object(
-    shared_tmp_path: &PathBuf,
-    own_tmp_path: &PathBuf,
-) -> io::Result<()> {
+fn materialize_shared_object(shared_tmp_path: &PathBuf, own_tmp_path: &PathBuf) -> io::Result<()> {
     // These files are renamed into independent user-visible destinations.
     // Sharing a writable inode would couple subsequent edits and permissions.
-    tokio::fs::copy(shared_tmp_path, own_tmp_path).await?;
+    std::fs::copy(shared_tmp_path, own_tmp_path)?;
     // The copy must be durable before it is renamed into place.
-    tokio::fs::File::open(own_tmp_path).await?.sync_all().await
+    std::fs::File::open(own_tmp_path)?.sync_all()
 }
 
 fn log_applied(change: &Change) {
@@ -953,15 +1020,15 @@ mod tests {
         assert!(coordinator.active.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn shared_download_targets_have_independent_content_and_permissions() {
+    #[test]
+    fn shared_download_targets_have_independent_content_and_permissions() {
         let tmp = tempfile::tempdir().unwrap();
         let shared = tmp.path().join("shared");
         let first = tmp.path().join("first");
         let second = tmp.path().join("second");
         std::fs::write(&shared, "original").unwrap();
-        materialize_shared_object(&shared, &first).await.unwrap();
-        materialize_shared_object(&shared, &second).await.unwrap();
+        materialize_shared_object(&shared, &first).unwrap();
+        materialize_shared_object(&shared, &second).unwrap();
 
         std::fs::write(&first, "edited").unwrap();
         assert_eq!(std::fs::read(&second).unwrap(), b"original");
@@ -1294,6 +1361,74 @@ mod tests {
             a.state.read().await.root_hash(),
             b.state.read().await.root_hash()
         );
+    }
+
+    #[test]
+    fn staging_limits_count_bytes_copies_and_large_singletons() {
+        let mut files = vec![test_entry("file", 1); PAGE_ROWS + 1];
+        assert_eq!(staging_count(&files, u64::MAX), PAGE_ROWS);
+        assert_eq!(staging_count(&files, 10), 5);
+        for f in &mut files {
+            f.size = MAX_STAGED_BYTES / 4;
+        }
+        assert_eq!(staging_count(&files, u64::MAX), 2);
+        files[0].size = MAX_STAGED_BYTES + 1;
+        assert_eq!(staging_count(&files, MAX_STAGED_BYTES), 0);
+        assert_eq!(staging_count(&files, u64::MAX), 1);
+        files[0].size = u64::MAX;
+        assert_eq!(staging_count(&files, u64::MAX), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_install_removes_staged_files_while_waiting_for_lock() {
+        let b = TestNode::start(&[]).await;
+        let entry = test_entry("pending", 1);
+        let guard = b.state.read().await;
+        let path = guard.tmp_recv_path(&entry);
+        std::fs::write(&path, b"x").unwrap();
+        let staged = vec![(entry, Some(RecvTmp::new(path.clone())))];
+        let state = Arc::clone(&b.state);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            tx.send(()).unwrap();
+            install_batch(&state, staged, &mut Vec::new()).await
+        });
+        rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!path.exists());
+        assert!(!b.root.join("pending").exists());
+    }
+
+    #[tokio::test]
+    async fn low_space_skips_large_object_and_installs_smaller_sibling() {
+        let a = TestNode::start(&[
+            ("big".into(), "too big".into()),
+            ("small".into(), "ok".into()),
+        ])
+        .await;
+        let b = TestNode::start(&[]).await;
+        a.trust(&b).await;
+        let rpc = b.client_for(&a).await;
+        let downloads = DownloadCoordinator {
+            space_limit: Some(3),
+            ..Default::default()
+        };
+        let err = reconcile_with_peer(rpc.clone(), Arc::clone(&b.state), downloads.clone(), a.id)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("insufficient staging space"));
+        assert!(!b.root.join("big").exists());
+        assert_eq!(b.read("small"), "ok");
+        assert!(downloads.active.lock().unwrap().is_empty());
+        assert!(std::fs::read_dir(b.root.join(".lil")).unwrap().all(|p| {
+            !p.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("recv-")
+        }));
+        b.pull(&rpc, &a).await;
+        assert_eq!(b.read("big"), "too big");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -779,6 +779,12 @@ pub struct DeltaStats {
     pub chunks: usize,
 }
 
+// Create under the caller's active download lease. An asynchronous open
+// could outlive a cancelled lease and recreate the already-removed path.
+fn create_receive_file(dest: &Path) -> io::Result<tokio::fs::File> {
+    std::fs::File::create(dest).map(tokio::fs::File::from_std)
+}
+
 /// Write the target object to `dest` following `plan`: local chunks are
 /// read from `basis`, remote chunks from `conn` in file order. Each chunk
 /// and the whole file are checked against the sender's hashes.
@@ -790,8 +796,7 @@ async fn rebuild(
     dest: &Path,
     content_hash: [u8; 32],
 ) -> io::Result<()> {
-    let mut out =
-        tokio::io::BufWriter::with_capacity(1024 * 1024, tokio::fs::File::create(dest).await?);
+    let mut out = tokio::io::BufWriter::with_capacity(1024 * 1024, create_receive_file(dest)?);
     let mut basis = tokio::fs::File::open(basis).await?;
     let mut whole = blake3::Hasher::new();
     let mut buf = Vec::new();
@@ -1609,7 +1614,7 @@ async fn stream_to_file(
     expected_hash: [u8; 32],
     dest: &Path,
 ) -> io::Result<()> {
-    let mut file = tokio::fs::File::create(dest).await?;
+    let mut file = create_receive_file(dest)?;
     let mut hasher = blake3::Hasher::new();
     let mut remaining = size;
     let mut buf = vec![0u8; max_plaintext_chunk()];

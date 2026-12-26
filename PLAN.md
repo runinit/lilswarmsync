@@ -267,9 +267,15 @@ unverified. A loopback port change exercises endpoint replacement only.
   bytes and final root with zero legacy reads. Tests cover separate child
   pages, directory mutation between requests and a simulated old server
   ignoring the new field. Historical binaries remain untested.
-- [ ] **H3 · Medium.** Bound queued downloads and staged bytes as well
-  as active fetches. Test low free space, a failed object in a batch,
-  cancellation and independent progress.
+- [x] **H3 · Medium.** Refill at most eight fetch jobs and install a
+  batch before staging the next one. Limit a batch to 256 files and
+  64 MiB including the shared-copy allowance. A larger object can run
+  alone. Check available space on the receive filesystem before each
+  batch. This is an estimate, with write and sync errors still decisive.
+  A simulated three-byte budget skipped a larger object and installed
+  its two-byte sibling. Tests cover retry, independent progress on a
+  failed transfer, cancelled leaders and waiters, and cancellation while
+  waiting to install staged files.
 - [ ] **H4 · Medium (D0/D2).** Both incremental trees regroup all entries,
   the cache and index are whole snapshots. E5 removed the duplicate save
   at the end of reconciliation. Measure
