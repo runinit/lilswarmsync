@@ -245,7 +245,9 @@ pub async fn reconcile_with_advertised_root(
         let s = state.read().await;
         changes
             .iter()
-            .filter(|c| c.new.kind == EntryKind::Tombstone)
+            // Never canonicalize descendants through a replacement link
+            // or try to rescan a path underneath a regular file.
+            .filter(|c| c.new.kind == EntryKind::Tombstone && !s.has_non_dir_ancestor(&c.path))
             .map(|c| s.root().join(&c.path))
             .collect()
     };
@@ -922,6 +924,87 @@ mod tests {
 
         async fn rescan(&self) {
             self.state.write().await.rescan().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn newer_child_survives_parent_delete_file_and_symlink_in_both_pull_orders() {
+        use std::fs;
+        for replacement in [EntryKind::Tombstone, EntryKind::File, EntryKind::Symlink] {
+            for editor_first in [true, false] {
+                let a = TestNode::start(&[("dir/child".into(), "original".into())]).await;
+                let b = TestNode::start(&[]).await;
+                a.trust(&b).await;
+                b.trust(&a).await;
+                let from_a = b.client_for(&a).await;
+                let from_b = a.client_for(&b).await;
+                b.pull(&from_a, &a).await;
+
+                let dir = a.root.join("dir");
+                fs::remove_dir_all(&dir).unwrap();
+                match replacement {
+                    EntryKind::File => fs::write(&dir, "replacement").unwrap(),
+                    EntryKind::Symlink => std::os::unix::fs::symlink("target", &dir).unwrap(),
+                    EntryKind::Tombstone => {}
+                    _ => unreachable!(),
+                }
+                a.rescan().await;
+                for edit in ["one", "two", "three", "survivor"] {
+                    fs::write(b.root.join("dir/child"), edit).unwrap();
+                    b.rescan().await;
+                }
+                let deleted = a.state.read().await.entry("dir/child").unwrap();
+                assert_eq!(deleted.version.lamport, 4);
+                assert_eq!(
+                    b.state
+                        .read()
+                        .await
+                        .entry("dir/child")
+                        .unwrap()
+                        .version
+                        .lamport,
+                    6
+                );
+                if !editor_first {
+                    a.pull(&from_b, &b).await;
+                    a.rescan().await;
+                }
+                b.pull(&from_a, &a).await;
+                let copies: Vec<_> = fs::read_dir(&b.root)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| name.starts_with("dir.conflict-"))
+                    .collect();
+                assert_eq!(
+                    copies.len(),
+                    1,
+                    "{replacement:?}, editor first {editor_first}"
+                );
+                let saved = format!("{}/child", copies[0]);
+                assert_eq!(b.read(&saved), "survivor");
+                b.rescan().await;
+                a.pull(&from_b, &b).await;
+                for node in [&a, &b] {
+                    node.rescan().await;
+                    assert_eq!(node.read(&saved), "survivor");
+                    match replacement {
+                        EntryKind::File => assert_eq!(node.read("dir"), "replacement"),
+                        EntryKind::Symlink => assert_eq!(
+                            fs::read_link(node.root.join("dir")).unwrap(),
+                            PathBuf::from("target")
+                        ),
+                        _ => assert!(!node.root.join("dir").exists()),
+                    }
+                    let index = crate::state::load_stored_entries(&node.root).unwrap();
+                    assert_eq!(index["dir/child"], deleted);
+                    assert_eq!(index[&saved].kind, EntryKind::File);
+                }
+                assert_eq!(
+                    a.state.read().await.root_hash(),
+                    b.state.read().await.root_hash()
+                );
+            }
         }
     }
 

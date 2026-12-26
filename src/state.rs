@@ -330,11 +330,8 @@ impl FolderState {
         if remote.kind == EntryKind::Tombstone && self.is_version_gced(&remote.version) {
             return false;
         }
-        // A live entry cannot sit below a path this node holds as a live
-        // file or symlink: the peer's parent directory lost (or has not yet
-        // won) against ours. Accepting it would write through our symlink or
-        // fail on our file. Once the peer adopts our version it tombstones
-        // the child, and that tombstone is accepted.
+        // Require a winning directory before restoring any children below
+        // a deleted or replaced parent, regardless of which side pulls first.
         if remote.kind != EntryKind::Tombstone && self.has_non_dir_ancestor(&remote.path) {
             return false;
         }
@@ -344,14 +341,14 @@ impl FolderState {
             .unwrap_or(true)
     }
 
-    fn has_non_dir_ancestor(&self, path: &str) -> bool {
+    pub(crate) fn has_non_dir_ancestor(&self, path: &str) -> bool {
         let mut end = 0;
         while let Some(offset) = path[end..].find('/') {
             end += offset;
             if self
                 .entries
                 .get(&path[..end])
-                .is_some_and(|e| matches!(e.kind, EntryKind::File | EntryKind::Symlink))
+                .is_some_and(|e| e.kind != EntryKind::Dir)
             {
                 return true;
             }
@@ -479,7 +476,7 @@ impl FolderState {
             // With a missing or non-directory parent there is nothing of
             // ours at this path to delete; record the tombstone regardless.
             if matches!(parent, ParentState::Ready) {
-                self.remove_for_tombstone(&remote.path)?;
+                self.remove_for_tombstone(&remote)?;
             }
         } else {
             if matches!(parent, ParentState::Blocked) {
@@ -516,7 +513,7 @@ impl FolderState {
 
         let mut extra_changes = Vec::new();
         if remote.kind != EntryKind::Dir {
-            self.tombstone_child_descendants(&path, &mut extra_changes);
+            self.tombstone_child_descendants(&path, Some(&remote.version), &mut extra_changes);
         }
 
         changed_paths.push(path.clone());
@@ -545,7 +542,7 @@ impl FolderState {
         apply_owner(tmp_path, remote.meta.owner);
         set_mode(tmp_path, sanitize_remote_mode(remote.mode))?;
         staged.sync_all()?;
-        self.clear_for_install(&remote.path, true)?;
+        self.clear_for_install(remote, true)?;
         fs::rename(tmp_path, &dest)?;
         Ok(())
     }
@@ -555,7 +552,7 @@ impl FolderState {
         match fs::symlink_metadata(&dest) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
-                self.clear_for_install(&remote.path, false)?;
+                self.clear_for_install(remote, false)?;
                 fs::create_dir(&dest)?;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&dest)?,
@@ -574,7 +571,7 @@ impl FolderState {
             )
         })?;
         validate_symlink_target(target)?;
-        self.clear_for_install(&remote.path, false)?;
+        self.clear_for_install(remote, false)?;
         create_symlink(target, &dest)
     }
 
@@ -670,7 +667,8 @@ impl FolderState {
     /// to a conflict copy, which the next scan picks up and syncs. With
     /// `keep_synced_file`, a synced regular file is left for the caller to
     /// replace atomically by rename.
-    fn clear_for_install(&self, relative: &str, keep_synced_file: bool) -> io::Result<()> {
+    fn clear_for_install(&self, remote: &Entry, keep_synced_file: bool) -> io::Result<()> {
+        let relative = &remote.path;
         let abs = self.root.join(relative);
         let metadata = match fs::symlink_metadata(&abs) {
             Ok(metadata) => metadata,
@@ -678,10 +676,7 @@ impl FolderState {
             Err(err) => return Err(err),
         };
         if metadata.is_dir() {
-            if !self.prune_indexed_tree(relative, &abs)? {
-                move_aside_as_conflict(&abs)?;
-            }
-            return Ok(());
+            return self.clear_directory(remote, &abs);
         }
         if self.disk_matches_index(relative, &abs, &metadata)? {
             if keep_synced_file && metadata.is_file() {
@@ -696,7 +691,8 @@ impl FolderState {
     /// proves is synced. A locally modified file is kept in place (the edit
     /// wins over the delete: the next scan records it as a new version);
     /// a directory keeps any untracked or ignored contents.
-    fn remove_for_tombstone(&self, relative: &str) -> io::Result<()> {
+    fn remove_for_tombstone(&self, remote: &Entry) -> io::Result<()> {
+        let relative = &remote.path;
         let abs = self.root.join(relative);
         let metadata = match fs::symlink_metadata(&abs) {
             Ok(metadata) => metadata,
@@ -704,11 +700,27 @@ impl FolderState {
             Err(err) => return Err(err),
         };
         if metadata.is_dir() {
-            self.prune_indexed_tree(relative, &abs)?;
+            self.clear_directory(remote, &abs)?;
         } else if self.disk_matches_index(relative, &abs, &metadata)? {
             fs::remove_file(&abs)?;
         } else {
             tracing::warn!("remote deleted {relative}, keeping unsynced local changes");
+        }
+        Ok(())
+    }
+
+    /// The parent arrives before the peer's individual child tombstones.
+    /// Resolve the subtree before removing a single file. Preserve the
+    /// directory as a unit, including the context of a newer child edit.
+    fn clear_directory(&self, remote: &Entry, abs: &Path) -> io::Result<()> {
+        if self
+            .live_descendants(&remote.path)
+            .any(|child| child.version > remote.version)
+        {
+            return move_aside_as_conflict(abs).map(|_| ());
+        }
+        if !self.prune_indexed_tree(&remote.path, abs)? && remote.kind != EntryKind::Tombstone {
+            move_aside_as_conflict(abs)?;
         }
         Ok(())
     }
@@ -906,56 +918,60 @@ impl FolderState {
             new,
         });
         if replaces_dir_with_non_dir {
-            self.tombstone_child_descendants(path, changes);
+            self.tombstone_child_descendants(path, None, changes);
         }
     }
 
     fn tombstone_descendants(&mut self, relative: &str, changes: &mut Vec<Change>) {
-        let prefix = format!("{relative}/");
-        let to_tombstone: Vec<String> = self
+        if let Some(old) = self
             .entries
-            .keys()
-            .filter(|p| **p == relative || p.starts_with(&prefix))
+            .get(relative)
+            .filter(|e| e.kind != EntryKind::Tombstone)
             .cloned()
-            .collect();
-        for path in to_tombstone {
-            let old = self.entries.get(&path).cloned().unwrap();
-            if old.kind == EntryKind::Tombstone {
-                continue;
-            }
-            let version = self.next_version();
-            let new = tombstone_entry(&path, &old, version);
-            self.set_entry(path.clone(), new.clone());
-            changes.push(Change {
-                path,
-                old: Some(old),
-                new,
-            });
+        {
+            self.record_deletion(old, None, changes);
+        }
+        self.tombstone_child_descendants(relative, None, changes);
+    }
+
+    fn live_descendants(&self, relative: &str) -> impl Iterator<Item = &Entry> {
+        let prefix = format!("{relative}/");
+        self.entries
+            .range(prefix.clone()..)
+            .take_while(move |(path, _)| path.starts_with(&prefix))
+            .map(|(_, e)| e)
+            .filter(|e| e.kind != EntryKind::Tombstone)
+    }
+
+    fn tombstone_child_descendants(
+        &mut self,
+        relative: &str,
+        parent: Option<&Version>,
+        changes: &mut Vec<Change>,
+    ) {
+        let children: Vec<_> = self.live_descendants(relative).cloned().collect();
+        for old in children {
+            self.record_deletion(old, parent, changes);
         }
     }
 
-    fn tombstone_child_descendants(&mut self, relative: &str, changes: &mut Vec<Change>) {
-        let prefix = format!("{relative}/");
-        let to_tombstone: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|p| p.starts_with(&prefix))
-            .cloned()
-            .collect();
-        for path in to_tombstone {
-            let old = self.entries.get(&path).cloned().unwrap();
-            if old.kind == EntryKind::Tombstone {
-                continue;
-            }
-            let version = self.next_version();
-            let new = tombstone_entry(&path, &old, version);
-            self.set_entry(path.clone(), new.clone());
-            changes.push(Change {
-                path,
-                old: Some(old),
-                new,
-            });
+    fn record_deletion(&mut self, old: Entry, parent: Option<&Version>, changes: &mut Vec<Change>) {
+        // Inherit a remote removal's version. A new local Lamport tick
+        // here could defeat the peer's explicit per-child versions.
+        let version = parent.cloned().unwrap_or_else(|| self.next_version());
+        let path = old.path.clone();
+        let mut new = tombstone_entry(&path, &old, version);
+        if parent.is_some() {
+            // Do not depend on the receiver's previous mode for the same
+            // inherited version on different replicas.
+            new.mode = None;
         }
+        self.set_entry(path.clone(), new.clone());
+        changes.push(Change {
+            path,
+            old: Some(old),
+            new,
+        });
     }
 
     fn next_version(&mut self) -> Version {

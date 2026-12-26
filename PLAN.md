@@ -18,7 +18,7 @@ Matching roots alone can hide damage.
 
 ## E — Data integrity and readiness
 
-**Local implementation complete, 2026-12-26. Next is F1.** An unchecked
+**Local implementation complete, 2026-12-26.** An unchecked
 item still needs work. The failure examples in E–G were observed on
 disposable local nodes unless marked as inspection.
 
@@ -123,11 +123,17 @@ Swarm, root-to-root ownership and power cuts.
 
 ## F — Convergence and recovery
 
-- [ ] **F1 · P1 · Define subtree conflict semantics.** A v3 directory
+- [x] **F1 · P1 · Define subtree conflict semantics.** A v3 directory
   deletion with v4 child deletion removed a v6 child edit by generating
   a v7 tombstone. Resolve descendants before destructive pruning, retain
   newer data or a conflict copy, test both pull orders and include
   directory-to-file and symlink replacements.
+
+  The incoming parent takes the original path. A newer live descendant
+  saves the entire directory as a conflict copy before pruning. Inherited
+  deletions use the parent's version until explicit child records arrive.
+  A loopback RPC test covers all six combinations and checks the saved
+  bytes, parent kind and persisted v4 deletion after rescanning both nodes.
 - [ ] **F2 · P1 · Prevent stale snapshot resurrection.** Restoring an
   acknowledged peer's pre-delete state after GC brought a v1 file back.
   Document clean reseeding and quarantine stale restores. Design path-level

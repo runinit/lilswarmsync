@@ -190,7 +190,7 @@ re-added.
 ## Applying Remote Changes
 
 A remote entry is applied only if its version beats the local index entry,
-and never below a path the local index holds as a live file or symlink.
+and a live child cannot appear below a file, symlink or tombstone.
 Before touching disk, the receiver checks that every parent of the path is a
 real directory (no symlink is ever written or deleted through), then
 compares what is on disk with the local index:
@@ -202,7 +202,14 @@ compares what is on disk with the local index:
   next scan syncs the copy as a new file.
 - A remote **deletion** removes only synced content. A locally edited file
   stays (the next scan records it as a newer version, so the edit beats the
-  delete); a deleted directory keeps any untracked or ignored files.
+  delete). Untracked or ignored files normally stay in place.
+- If a winning delete, file or symlink replaces a directory containing
+  any indexed live descendant newer than the incoming parent, the receiver
+  first renames the **whole directory** to a sibling conflict path. The
+  next scan indexes the copy subject to its new path's ignore rules.
+  The parent version covers displaced children until any newer explicit
+  child tombstones arrive. A receiver never creates a fresh local version
+  for those inherited deletions.
 
 Scans read the filesystem without holding the state lock, so peers' RPCs are
 answered while large files hash. Scans and remote applies are serialized by
