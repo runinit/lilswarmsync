@@ -18,8 +18,10 @@
 //!   Until enough peers have joined, it keeps waiting; `min_peers: 0`
 //!   succeeds without any.
 //! * `{"cmd":"wait","min_peers":1,"timeout_ms":30000}`: like `flush` without
-//!   the rescan. Use before starting a task, to know the local copy has
-//!   caught up.
+//!   the rescan. Disconnected groups can agree on different states.
+//! * `wait_checkpoint`: requires the source flush's `checkpoint` (live root)
+//!   as well as ordinary wait's matching round. A separate verb prevents
+//!   older daemons from silently ignoring a new field on `wait`.
 
 use std::collections::HashMap;
 use std::io;
@@ -61,7 +63,7 @@ const CLIENT_TIMEOUT_STATUS: Duration = Duration::from_secs(30);
 const CLIENT_TIMEOUT_RESCAN: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
+#[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlRequest {
     Ping,
     Status,
@@ -73,6 +75,13 @@ pub enum ControlRequest {
         timeout_ms: u64,
     },
     Wait {
+        #[serde(default)]
+        min_peers: Option<usize>,
+        #[serde(default = "default_timeout")]
+        timeout_ms: u64,
+    },
+    WaitCheckpoint {
+        checkpoint: String,
         #[serde(default)]
         min_peers: Option<usize>,
         #[serde(default = "default_timeout")]
@@ -175,12 +184,30 @@ async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInf
             if let Err(err) = rescan(shared).await {
                 return scan_error(err);
             }
-            barrier(shared, min_peers, timeout_ms, started, false).await
+            barrier(shared, min_peers, timeout_ms, started, false, None).await
         }
         ControlRequest::Wait {
             min_peers,
             timeout_ms,
-        } => barrier(shared, min_peers, timeout_ms, Instant::now(), true).await,
+        } => barrier(shared, min_peers, timeout_ms, Instant::now(), true, None).await,
+        ControlRequest::WaitCheckpoint {
+            checkpoint,
+            min_peers,
+            timeout_ms,
+        } => {
+            let Ok(hash) = blake3::Hash::from_hex(&checkpoint) else {
+                return json!({"ok": false, "error": "checkpoint must be a 64-digit hex live root"});
+            };
+            barrier(
+                shared,
+                min_peers,
+                timeout_ms,
+                Instant::now(),
+                true,
+                Some(*hash.as_bytes()),
+            )
+            .await
+        }
     }
 }
 
@@ -195,8 +222,24 @@ async fn rescan(shared: &DaemonShared) -> io::Result<StateSnapshot> {
     apply_filesystem_paths(shared, Vec::new()).await
 }
 
-fn roots(snapshot: &StateSnapshot) -> ([u8; 32], [u8; 32]) {
-    (snapshot.state_root, snapshot.live_root)
+type RootPair = ([u8; 32], [u8; 32]);
+
+#[derive(Clone, Copy)]
+struct Round {
+    local: RootPair,
+    checkpoint: Option<[u8; 32]>,
+    needed: usize,
+    deadline: Instant,
+}
+
+impl Round {
+    fn on_checkpoint(self) -> bool {
+        self.checkpoint.is_none_or(|root| self.local.1 == root)
+    }
+
+    fn accepts(self, pair: RootPair) -> bool {
+        self.on_checkpoint() && pair == self.local
+    }
 }
 
 /// Wait until enough active peers report this node's roots.
@@ -209,6 +252,7 @@ async fn barrier(
     timeout_ms: u64,
     started: Instant,
     catch_up: bool,
+    checkpoint: Option<[u8; 32]>,
 ) -> Value {
     let deadline = started + Duration::from_millis(timeout_ms.min(MAX_TIMEOUT_MS));
     let mut announced = None;
@@ -223,10 +267,16 @@ async fn barrier(
                     "waited_ms": started.elapsed().as_millis() as u64,
                 });
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio::time::sleep(
+                POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
             continue;
         }
-        let current = roots(&snapshot);
+        let current = (snapshot.state_root, snapshot.live_root);
+        // GC may legitimately change the state root since the writer
+        // flushed. Pin its live root across rounds, and require both
+        // current roots to match within a round.
         if announced != Some(current) {
             publish_sync_state(
                 &shared.publisher,
@@ -243,29 +293,47 @@ async fn barrier(
         // Only an explicit `--peers 0` succeeds without any peer.
         let needed = min_peers.unwrap_or(peers.len());
         let enough_members = needed <= peers.len() && (needed > 0 || min_peers.is_some());
+        let round = Round {
+            local: current,
+            checkpoint,
+            needed,
+            deadline,
+        };
         let (matched, lagging) = if enough_members && needed > 0 {
-            probe(shared, &peers, current, requested.as_mut()).await
+            probe(shared, &peers, round, requested.as_mut()).await
         } else {
             (Vec::new(), Vec::new())
         };
         let waited_ms = started.elapsed().as_millis() as u64;
         let unchanged = {
             let state = shared.state.read().await;
-            state.is_ready() && (state.root_hash(), state.live_root_hash()) == current
+            let group = shared.group.read().await;
+            state.is_ready()
+                && (state.root_hash(), state.live_root_hash()) == current
+                && group.active_peers() == peers
         };
-        if enough_members && matched.len() >= needed && unchanged {
+        let expired = Instant::now() >= deadline;
+        if enough_members
+            && round.on_checkpoint()
+            && matched.len() >= needed
+            && unchanged
+            && !expired
+        {
             return json!({
                 "ok": true,
                 "state_root": hex(current.0),
                 "live_root": hex(current.1),
+                "checkpoint": hex(current.1),
                 "matched": matched,
                 "needed": needed,
                 "waited_ms": waited_ms,
             });
         }
-        if Instant::now() >= deadline {
+        if expired {
             let error = if !unchanged {
-                "timed out: local state changed during peer checks".to_string()
+                "timed out: state or membership changed during peer checks".to_string()
+            } else if !round.on_checkpoint() {
+                "timed out waiting for writer checkpoint".to_string()
             } else if enough_members {
                 format!("timed out: {} of {needed} peers in sync", matched.len())
             } else {
@@ -278,26 +346,31 @@ async fn barrier(
             return json!({
                 "ok": false,
                 "error": error,
+                "live_root": hex(current.1),
+                "required_checkpoint": checkpoint.map(hex),
                 "matched": matched,
                 "lagging": lagging,
                 "waited_ms": waited_ms,
             });
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::time::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())))
+            .await;
     }
 }
 
 async fn probe(
     shared: &DaemonShared,
     peers: &[NodeId],
-    current: ([u8; 32], [u8; 32]),
+    round: Round,
     mut requested: Option<&mut HashMap<NodeId, [u8; 32]>>,
 ) -> (Vec<String>, Vec<String>) {
     let mut set = JoinSet::new();
     for &peer in peers {
         let rpc = shared.publisher.clone();
         set.spawn(async move {
-            let roots = tokio::time::timeout(PEER_PROBE_TIMEOUT, rpc.get_root(peer)).await;
+            let limit =
+                PEER_PROBE_TIMEOUT.min(round.deadline.saturating_duration_since(Instant::now()));
+            let roots = tokio::time::timeout(limit, rpc.get_root(peer)).await;
             (peer, roots.ok().and_then(Result::ok))
         });
     }
@@ -305,14 +378,20 @@ async fn probe(
     while let Some(result) = set.join_next().await {
         let Ok((peer, report)) = result else { continue };
         if let Some((state, live, lamport)) = report {
-            if (state, live) == current {
+            if round.accepts((state, live)) {
                 matched.push(peer.to_string());
+                // A slow extra member must not consume the caller's entire
+                // timeout after the requested quorum already responded.
+                if matched.len() >= round.needed {
+                    break;
+                }
                 continue;
             }
             // A startup probe may have failed during a peer's refresh.
             // Wait already has a fresh authenticated root. Use it to
             // catch up once per peer version, without waiting for gossip.
-            if let Some(requested) = requested.as_mut()
+            if (state, live) != round.local
+                && let Some(requested) = requested.as_mut()
                 && requested.insert(peer, state) != Some(state)
             {
                 crate::daemon::reconcile_reported_root(shared, peer, state, live, lamport);
@@ -332,7 +411,9 @@ fn client_timeout(request: &ControlRequest) -> Duration {
         ControlRequest::Ping => CLIENT_TIMEOUT_PING,
         ControlRequest::Status => CLIENT_TIMEOUT_STATUS,
         ControlRequest::Rescan => CLIENT_TIMEOUT_RESCAN,
-        ControlRequest::Flush { timeout_ms, .. } | ControlRequest::Wait { timeout_ms, .. } => {
+        ControlRequest::Flush { timeout_ms, .. }
+        | ControlRequest::Wait { timeout_ms, .. }
+        | ControlRequest::WaitCheckpoint { timeout_ms, .. } => {
             Duration::from_millis((*timeout_ms).min(MAX_TIMEOUT_MS)) + CLIENT_GRACE
         }
     }
@@ -366,7 +447,19 @@ async fn request_inner(folder: &Path, request: &ControlRequest) -> io::Result<Va
     stream.write_all(&line).await?;
     let mut response = String::new();
     BufReader::new(stream).read_line(&mut response).await?;
-    serde_json::from_str(response.trim()).map_err(io::Error::other)
+    let reply: Value = serde_json::from_str(response.trim()).map_err(io::Error::other)?;
+    if let ControlRequest::WaitCheckpoint { checkpoint, .. } = request
+        && reply["ok"] == true
+        && (!reply["checkpoint"]
+            .as_str()
+            .is_some_and(|root| root.eq_ignore_ascii_case(checkpoint))
+            || reply["live_root"] != reply["checkpoint"])
+    {
+        return Err(io::Error::other(
+            "daemon did not confirm the requested checkpoint",
+        ));
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -397,6 +490,51 @@ mod tests {
             ControlRequest::Ping
         );
         assert!(serde_json::from_str::<ControlRequest>(r#"{"cmd":"rm -rf"}"#).is_err());
+    }
+
+    #[test]
+    fn checkpoint_counts_only_the_current_pair_even_across_gc() {
+        let live = [1; 32];
+        let before = ([2; 32], live);
+        let after = ([3; 32], live);
+        let stale = ([4; 32], [0; 32]);
+        let reports = [before, stale, after, (after.0, stale.1)];
+        let mut round = Round {
+            local: before,
+            checkpoint: Some(live),
+            needed: 2,
+            deadline: Instant::now(),
+        };
+        for pair in [before, after, stale] {
+            round.local = pair;
+            let matches: Vec<_> = reports
+                .iter()
+                .copied()
+                .filter(|p| round.accepts(*p))
+                .collect();
+            if pair == stale {
+                assert!(matches.is_empty());
+            } else {
+                assert_eq!(matches, vec![pair]);
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_requests_cannot_downgrade_to_ordinary_wait() {
+        let request = ControlRequest::WaitCheckpoint {
+            checkpoint: hex([7; 32]),
+            min_peers: Some(1),
+            timeout_ms: 123,
+        };
+        let mut json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["cmd"], "wait_checkpoint");
+        assert_eq!(
+            serde_json::from_value::<ControlRequest>(json.clone()).unwrap(),
+            request
+        );
+        json["cmd"] = json!("wait");
+        assert!(serde_json::from_value::<ControlRequest>(json).is_err());
     }
 
     #[test]

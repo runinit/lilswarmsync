@@ -16,8 +16,9 @@
 # key and control socket), and many images refuse a data directory that is
 # not empty.
 #
-# Barriers: run `lilswarmsync flush|wait /data --peers 1` in the local task
-# (docker exec), or against /var/lib/lilvol on the host as root. Without
+# For writer moves, stop writes and run `lilswarmsync flush /data --peers 1`.
+# Pass its checkpoint to `lilswarmsync wait /data --peers 1 --checkpoint ROOT`
+# on the destination. Run commands in the corresponding local task. Without
 # --peers, every member must answer, and one drained node blocks them.
 #
 # Step-by-step test guide: deploy/swarm/TESTING.md

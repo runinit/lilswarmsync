@@ -131,11 +131,20 @@ async fn run(cli: Cli) -> io::Result<()> {
         Command::Wait {
             folder,
             peers,
+            checkpoint,
             timeout_secs,
         } => {
-            let request = control::ControlRequest::Wait {
-                min_peers: peers,
-                timeout_ms: timeout_secs.saturating_mul(1000),
+            let timeout_ms = timeout_secs.saturating_mul(1000);
+            let request = match checkpoint {
+                Some(checkpoint) => control::ControlRequest::WaitCheckpoint {
+                    checkpoint,
+                    min_peers: peers,
+                    timeout_ms,
+                },
+                None => control::ControlRequest::Wait {
+                    min_peers: peers,
+                    timeout_ms,
+                },
             };
             return control_cmd(&folder, &request).await;
         }

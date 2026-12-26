@@ -119,8 +119,14 @@ answer, and a drained node blocks them.
 | 6 | Partition | Block TCP 7420 between node 3 and the others for 2 min (iptables in the task's network namespace, or `docker network disconnect`); edit and delete files on both sides; restore | All converge after healing. Edit-vs-delete is decided by version: an edit made after the delete's version survives, an older edit does not — either outcome is correct if all nodes agree. Also replace a directory while its child gets a higher version on the other side. Verify the replacement and the child's bytes under a sibling conflict directory after rescanning. During the partition `flush --peers 1` on node 1 succeeds and plain `flush` times out listing node 3 |
 | 7 | Drain and wipe | `docker node update --availability drain node3`; wipe `/var/lib/lilvol` on node 3; set it back to `active`; then `lilswarmsync remove /data <old node-3 id>` | Node 3 rejoins with a new ID and pulls everything; after the remove, `peers` shows the old ID as Removed and plain `flush` works again |
 | 8 | Eviction | Stop node 3's task (drain it), then `lilswarmsync remove /data <node-3 id>`; set it back to `active` | Node 3 stays Removed in `peers` on all nodes, even though it still has the key |
-| 9 | App move | Writer app on node 1 appends to `/var/lib/lilvol/app1/seq.log`; stop it; `flush /data --peers 1` on node 1; `wait /data --peers 1` on node 2. Verify matching `live_root`, file checksums and final sequence number before starting the app on node 2 | Stop on any mismatch, even when both commands passed. No missing or duplicated records |
+| 9 | App move | Writer app on node 1 appends to `/var/lib/lilvol/app1/seq.log`; stop it; run `flush /data --peers 1` on node 1 and require success. Pass its full JSON `checkpoint` value out of band to node 2 and run `wait /data --peers 1 --checkpoint "$CHECKPOINT"`. Verify matching `live_root`, file checksums and final sequence number before starting the app on node 2 | Stop on any mismatch, even when both commands passed. No missing or duplicated records |
 | 10 | Restart all | `docker service update --force lilswarmsync_lilswarmsync` | All rejoin with the same IDs; data unchanged |
+
+With four test nodes, sync record 1 everywhere. Stop C and D, write
+record 2 on A and flush to B. Stop A and B and restart C and D. Plain
+wait on C can match D. A wait on C with A's checkpoint must time out.
+Restore B and verify C now passes the same checkpoint with record 2
+on disk. Keep application writers stopped throughout the handoff.
 
 ## 7. When something fails
 

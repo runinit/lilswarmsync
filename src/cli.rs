@@ -198,10 +198,13 @@ pub enum Command {
         timeout_secs: u64,
     },
     /// Wait until peers report the same state as this node (exit 1 on
-    /// timeout). Run before a container starts on this node.
+    /// timeout). For a writer move, supply the source flush checkpoint.
     Wait {
         /// Folder of the running daemon
         folder: PathBuf,
+        /// Require the exact live root from a successful writer flush
+        #[arg(long, value_name = "LIVE_ROOT")]
+        checkpoint: Option<String>,
         /// Peers that must match (default: every active peer)
         #[arg(long, value_name = "N")]
         peers: Option<usize>,

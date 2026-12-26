@@ -75,7 +75,7 @@ request per connection:
 
 ```bash
 lilswarmsync flush <folder> [--peers N] [--timeout-secs 30]   # rescan now, wait for N peers to hold it
-lilswarmsync wait  <folder> [--peers N] [--timeout-secs 30]   # wait until N peers match this node
+lilswarmsync wait  <folder> [--checkpoint LIVE_ROOT] [--peers N] [--timeout-secs 30]   # wait until N peers match this node
 lilswarmsync rescan <folder>
 lilswarmsync ping   <folder> [--timeout-secs 5]                # health check: does the daemon answer?
 ```
@@ -92,22 +92,39 @@ commands return both roots on success and exit nonzero on timeout.
 Upgrade all peers before relying on these checks. Older peers can
 report a stale index at startup.
 
-**Before moving a writer**, stop application writes, flush on the source
-and wait on the destination. Two successful commands can involve different
-groups of peers. Compare the returned `live_root` values, the file manifest
-and the last application sequence number independently before allowing the
-destination to write. Keep an external backup and use disposable volumes
-for testing.
+**Before moving a writer**, stop application writes and keep them stopped
+through verification. Run `lilswarmsync flush /data --peers 1` on the
+source. Require exit 0 and copy the complete 64-digit `checkpoint` from
+its JSON response through the handoff controller, outside the synced tree.
+On the destination, supply that value as `CHECKPOINT` and run
+
+```bash
+lilswarmsync wait /data --peers 1 --checkpoint "${CHECKPOINT:?missing writer checkpoint}"
+```
+
+Stop on any failure. Plain `wait` can succeed on an isolated pair holding
+old data. A checkpoint requires the exact live tree confirmed by the
+writer, including versions. Garbage collection can change the state root
+while keeping this checkpoint valid. Later edits can make it unreachable.
+In that case investigate and flush again on the authoritative writer.
+This check does not fence other writers or force a destination disk scan.
+Independently verify the manifest and last application sequence number
+before enabling writes. Keep an external backup and use disposable volumes.
 
 Without `--peers`, every active member must match, and a member that is
 down (a drained or wiped Swarm node that was never removed) makes every
 barrier time out. On Swarm, pass `--peers 1` (or a quorum) instead. A node
 that has not joined any peer yet keeps waiting until it has enough of them
-or the timeout passes. `--peers 0` still requires local readiness.
+or the timeout passes. `--peers 0` still requires local readiness and any
+supplied checkpoint.
 
 Raw protocol: `{"cmd":"ping"}`, `{"cmd":"status"}`, `{"cmd":"rescan"}`,
 `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`,
-`{"cmd":"wait","min_peers":1,"timeout_ms":30000}`. Each answer is one JSON line with `"ok"`.
+`{"cmd":"wait","min_peers":1,"timeout_ms":30000}`, or
+`{"cmd":"wait_checkpoint","checkpoint":"<64 hex digits>","min_peers":1,"timeout_ms":30000}`.
+Each answer is one JSON line with `"ok"`. Use the dedicated verb for
+checkpointed waits. An old daemon can silently ignore extra fields on
+ordinary `wait`. Require upgraded peers and never fall back to plain wait.
 
 ### Group-key joining (no invite tickets)
 
@@ -251,7 +268,7 @@ lilswarmsync join   <folder> <ticket> [--name <name>] [--exit] [--port <port>]
 lilswarmsync peers  <folder>
 lilswarmsync remove <folder> <id>
 lilswarmsync flush  <folder> [--peers N] [--timeout-secs S]
-lilswarmsync wait   <folder> [--peers N] [--timeout-secs S]
+lilswarmsync wait   <folder> [--checkpoint LIVE_ROOT] [--peers N] [--timeout-secs S]
 lilswarmsync rescan <folder>
 lilswarmsync ping   <folder> [--timeout-secs S]
 lilswarmsync keygen

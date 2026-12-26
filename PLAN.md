@@ -191,16 +191,17 @@ and a writer checkpoint across partitions remain open.
 
 ## G — Handoff and operations
 
-- [ ] **G1 · P1 · Require a writer checkpoint.** With four fully connected
+- [x] **G1 · P1 · Require a writer checkpoint.** With four fully connected
   nodes at v1, C/D stopped, A flushed v2 to B with `--peers 1`. After
-  switching the running pair, C matched D at v1 and wait passed. Count
-  only acknowledgements for one state, return that exact checkpoint and
-  let a destination require it. Test non-overlapping groups, mixed old
-  and current replies, GC and timeouts. Define mixed-version behavior
-  before changing the protocol. Until then quiesce the writer and verify
-  destination bytes and final sequence number independently. E4 now counts
-  one pair of roots per round and returns both. Requiring the writer's
-  checkpoint at the destination and four-node validation are still open.
+  switching the running pair, C matched D at v1 and plain wait passed.
+
+  The source returns its confirmed live root as `checkpoint`. Destination
+  `wait --checkpoint` requires it and rechecks local readiness, both roots
+  and membership. A separate local verb rejects old daemons. Upgrade
+  all peers for verified startup. Loopback tests cover disjoint pairs,
+  zero peers, timeout, recovery with v2 bytes, invalid requests and GC.
+  Unit tests cover mixed replies. The application still needs to stop
+  writes and verify the final sequence independently.
 - [ ] **G2 · P2 · Bind stop to a folder.** A stale PID for another live
   daemon stopped the wrong volume. Verify control socket or lock ownership
   and process lifetime, keep PID cleanup under the owning lock and test

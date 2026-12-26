@@ -172,8 +172,19 @@ requires only local readiness. The default requires every active peer
 and at least one. `wait` skips the forced rescan. A differing peer root
 can trigger reconciliation through the same queue used by announcements.
 This lets a restarted peer catch up after a failed startup probe. Only
-a fresh matching response counts toward success. Independent barriers
-can still confirm different states on disconnected groups.
+a fresh matching response counts toward success. The daemon rechecks
+membership and readiness after probing. It returns the verified live
+root as `checkpoint` alongside both roots.
+
+A writer handoff uses the distinct local `wait_checkpoint` request. The
+writer's live root must match even with zero peers. The state root may
+advance across GC between commands, but both current roots must agree
+within the successful round. A later tree is not proof of the requested
+checkpoint. The CLI checks the returned checkpoint and live root.
+Older daemons reject the new verb. New daemons reject extra fields on
+ordinary wait. There is no peer protocol change or automatic fallback.
+Upgrade every participant because older peers can answer before startup
+verification. A successful barrier grants no writer lease.
 
 ## Group Keys
 
