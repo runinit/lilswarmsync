@@ -7,7 +7,7 @@ use crate::endpoints::AddressBook;
 use crate::group::{self, GroupState, MemberEntry};
 use crate::groupkey::GroupKey;
 use crate::identity::{Identity, NodeId};
-use crate::protocol::{RequestMessage, ResponseMessage};
+use crate::protocol::{PAGE_ROWS, PageRequest, RequestMessage, ResponseMessage, Section};
 use crate::state::{Entry, FolderState, TreeNode, hex};
 use crate::transport::{MAX_BLOB_BYTES, NoiseConnection, max_plaintext_chunk};
 use std::collections::{HashMap, VecDeque};
@@ -135,6 +135,10 @@ pub struct RpcClient {
     addresses: AddressBook,
     pool: Arc<ConnPool>,
     status: Option<Arc<crate::live::StatusState>>,
+    #[cfg(test)]
+    pub legacy_server: bool,
+    #[cfg(test)]
+    pub legacy_reads: Arc<AtomicU64>,
 }
 
 impl RpcClient {
@@ -144,6 +148,10 @@ impl RpcClient {
             addresses,
             pool: Arc::new(ConnPool::default()),
             status: None,
+            #[cfg(test)]
+            legacy_server: false,
+            #[cfg(test)]
+            legacy_reads: Arc::default(),
         }
     }
 
@@ -199,79 +207,129 @@ impl RpcClient {
         }
     }
 
-    pub async fn get_node(&self, peer: NodeId, prefix: &str) -> io::Result<Option<TreeNode>> {
+    pub async fn node_page(
+        &self,
+        peer: NodeId,
+        prefix: &str,
+        page: PageRequest,
+    ) -> io::Result<PageReply> {
         let request_id = next_request_id();
+        let request_page = Some(page.clone());
+        // Simulate an old responder ignoring the additive request field.
+        #[cfg(test)]
+        let request_page = if self.legacy_server {
+            None
+        } else {
+            request_page
+        };
         let request = RequestMessage::GetNode {
             request_id,
             prefix: prefix.to_string(),
+            page: request_page,
         };
         match self.round_trip(peer, request).await? {
             ResponseMessage::Node {
                 request_id: actual,
-                node,
-            } if actual == request_id => Ok(node),
+                node: Some(node),
+            } if actual == request_id
+                && page.section == Section::Entries
+                && page.after.is_none() =>
+            {
+                Ok(PageReply::Legacy(node))
+            }
+            ResponseMessage::NodePage {
+                request_id: actual,
+                hash,
+                items,
+                more,
+            } if actual == request_id
+                && hash == page.hash
+                && page.section != Section::Values
+                && items.len() <= PAGE_ROWS
+                && (!more || items.len() == PAGE_ROWS) =>
+            {
+                let mut previous = page.after.as_deref();
+                for (name, _) in &items {
+                    if name.is_empty()
+                        || name.contains('/')
+                        || previous.is_some_and(|p| name.as_str() <= p)
+                    {
+                        return Err(io::Error::other("invalid directory cursor order"));
+                    }
+                    previous = Some(name);
+                }
+                Ok(PageReply::Hashes(items, more))
+            }
+            ResponseMessage::Entries {
+                request_id: actual,
+                entries,
+            } if actual == request_id
+                && page.section == Section::Values
+                && entries.len() <= PAGE_ROWS =>
+            {
+                Ok(PageReply::Values(entries))
+            }
             ResponseMessage::Error {
                 request_id: actual,
                 message,
             } if actual == request_id => Err(io::Error::other(message)),
-            response => Err(io::Error::other(format!(
-                "unexpected GetNode response from {peer}: {response:?}"
-            ))),
+            _ => Err(io::Error::other("unexpected or stale directory page")),
         }
     }
 
-    /// All entries under `prefix`, fetched in pages so a directory
-    /// whose entry list exceeds the 16 MiB message cap still syncs.
-    /// Peers too old to know the paged request fail it; those get the
-    /// legacy single-shot request (and keep the old cap).
-    pub async fn get_entries(&self, peer: NodeId, prefix: &str) -> io::Result<Vec<Entry>> {
-        match self.get_entries_paged(peer, prefix).await {
-            Ok(entries) => Ok(entries),
-            Err(err) => {
-                tracing::debug!("paged GetEntries failed for {peer} ({err}); trying legacy");
-                self.get_entries_legacy(peer, prefix).await
+    /// Only used after a peer explicitly returned an old, complete Node.
+    /// Pre-page servers close the connection on an unknown request.
+    pub async fn legacy_page(
+        &self,
+        peer: NodeId,
+        prefix: &str,
+        offset: usize,
+        first: bool,
+    ) -> io::Result<LegacyPage> {
+        #[cfg(test)]
+        self.legacy_reads.fetch_add(1, Ordering::Relaxed);
+        let request_id = next_request_id();
+        let request = RequestMessage::GetEntriesPage {
+            request_id,
+            prefix: prefix.to_string(),
+            offset: offset as u64,
+            limit: PAGE_ROWS as u64,
+        };
+        let response = match self.round_trip(peer, request).await {
+            Err(e)
+                if first
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                return self
+                    .get_entries_legacy(peer, prefix)
+                    .await
+                    .map(LegacyPage::All);
             }
-        }
-    }
-
-    async fn get_entries_paged(&self, peer: NodeId, prefix: &str) -> io::Result<Vec<Entry>> {
-        const PAGE_LIMIT: u64 = 512;
-        let mut all = Vec::new();
-        let mut offset: u64 = 0;
-        loop {
-            let request_id = next_request_id();
-            let request = RequestMessage::GetEntriesPage {
-                request_id,
-                prefix: prefix.to_string(),
-                offset,
-                limit: PAGE_LIMIT,
-            };
-            let (mut page, next_offset) = match self.round_trip(peer, request).await? {
-                ResponseMessage::EntriesPage {
-                    request_id: actual,
-                    entries,
-                    next_offset,
-                } if actual == request_id => (entries, next_offset),
-                ResponseMessage::Error {
-                    request_id: actual,
-                    message,
-                } if actual == request_id => return Err(io::Error::other(message)),
-                response => {
-                    return Err(io::Error::other(format!(
-                        "unexpected GetEntriesPage response from {peer}: {response:?}"
-                    )));
-                }
-            };
-            all.append(&mut page);
-            match next_offset {
-                None => return Ok(all),
-                Some(next) if next > offset => offset = next,
-                Some(next) => {
-                    return Err(io::Error::other(format!(
-                        "peer {peer} returned non-advancing page offset {next} after {offset}"
-                    )));
-                }
+            result => result?,
+        };
+        match response {
+            ResponseMessage::EntriesPage {
+                request_id: actual,
+                entries,
+                next_offset,
+            } if actual == request_id
+                && entries.len() <= PAGE_ROWS
+                && next_offset.is_none_or(|n| {
+                    n == (offset + entries.len()) as u64 && !entries.is_empty()
+                }) =>
+            {
+                Ok(LegacyPage::Page(entries))
             }
+            ResponseMessage::Error {
+                request_id: actual,
+                message,
+            } if actual == request_id => Err(io::Error::other(message)),
+            _ => Err(io::Error::other("invalid legacy page")),
         }
     }
 
@@ -776,35 +834,101 @@ async fn rebuild(
     Ok(())
 }
 
-/// Entries directly under `prefix`, in name order (the node's
-/// `BTreeMap` order), which paging offsets index into.
-fn entries_for_prefix(state: &FolderState, prefix: &str) -> Vec<Entry> {
-    let Some(node) = state.node(prefix) else {
-        return Vec::new();
-    };
-    let prefix = prefix.trim_matches('/');
-    node.entries
-        .keys()
-        .filter_map(|name| {
-            let path = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            state.entry(&path)
-        })
-        .collect()
+pub enum LegacyPage {
+    Page(Vec<Entry>),
+    All(Vec<Entry>),
 }
 
-/// One page of `all` plus the next offset, if any. `limit` is clamped
-/// so a peer cannot ask for an unbounded page; offsets past the end
-/// yield an empty last page.
-fn page_slice<T>(all: &[T], offset: u64, limit: u64) -> (&[T], Option<u64>) {
-    let limit = limit.clamp(1, 4096) as usize;
-    let start = (offset as usize).min(all.len());
-    let end = (start + limit).min(all.len());
-    let next = (end < all.len()).then_some(end as u64);
-    (&all[start..end], next)
+pub enum PageReply {
+    Legacy(TreeNode),
+    Hashes(Vec<(String, [u8; 32])>, bool),
+    Values(Vec<Entry>),
+}
+
+fn direct_entry(state: &FolderState, prefix: &str, name: &str) -> Option<Entry> {
+    if prefix.is_empty() {
+        state.entry(name)
+    } else {
+        state.entry(&format!("{prefix}/{name}"))
+    }
+}
+
+fn node_page_response(
+    state: &FolderState,
+    prefix: &str,
+    request_id: u64,
+    page: PageRequest,
+) -> ResponseMessage {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let prefix = prefix.trim_matches('/');
+    let Some(node) = state
+        .tree()
+        .nodes
+        .get(prefix)
+        .filter(|n| n.hash == page.hash)
+    else {
+        return ResponseMessage::Error {
+            request_id,
+            message: "stale directory hash, retry from current root".into(),
+        };
+    };
+    let map = if page.section == Section::Children {
+        &node.children
+    } else {
+        &node.entries
+    };
+    let start = page.after.map_or(Unbounded, Excluded);
+    let mut range = map.range((start, Unbounded));
+    if page.section == Section::Values {
+        let Some(entries) = range
+            .take(PAGE_ROWS)
+            .map(|(name, _)| direct_entry(state, prefix, name))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return ResponseMessage::Error {
+                request_id,
+                message: "directory entry missing from index".into(),
+            };
+        };
+        return ResponseMessage::Entries {
+            request_id,
+            entries,
+        };
+    }
+    let items = range
+        .by_ref()
+        .take(PAGE_ROWS)
+        .map(|(name, hash)| (name.clone(), *hash))
+        .collect();
+    ResponseMessage::NodePage {
+        request_id,
+        hash: node.hash,
+        items,
+        more: range.next().is_some(),
+    }
+}
+
+/// Pre-cursor clients still use offsets. Skip keys without cloning the node
+/// and materialize only the requested values.
+fn legacy_entries(
+    state: &FolderState,
+    prefix: &str,
+    offset: usize,
+    limit: usize,
+) -> (Vec<Entry>, Option<u64>) {
+    let prefix = prefix.trim_matches('/');
+    let Some(node) = state.tree().nodes.get(prefix) else {
+        return (vec![], None);
+    };
+    let entries = node
+        .entries
+        .keys()
+        .skip(offset)
+        .take(limit)
+        .filter_map(|name| direct_entry(state, prefix, name))
+        .collect();
+    let end = offset.saturating_add(limit);
+    (entries, (end < node.entries.len()).then_some(end as u64))
 }
 
 async fn request_object_header(
@@ -1376,7 +1500,11 @@ async fn handle_request(
                 members: group.read().await.members(),
             }
         }
-        RequestMessage::GetNode { request_id, prefix } => {
+        RequestMessage::GetNode {
+            request_id,
+            prefix,
+            page,
+        } => {
             if let Err(e) = check_member(group, peer, request_id).await {
                 return e;
             }
@@ -1386,6 +1514,9 @@ async fn handle_request(
                     request_id,
                     message: "local state is not ready".into(),
                 };
+            }
+            if let Some(page) = page {
+                return node_page_response(&state, &prefix, request_id, page);
             }
             ResponseMessage::Node {
                 request_id,
@@ -1405,7 +1536,7 @@ async fn handle_request(
             }
             ResponseMessage::Entries {
                 request_id,
-                entries: entries_for_prefix(&state, &prefix),
+                entries: legacy_entries(&state, &prefix, 0, usize::MAX).0,
             }
         }
         RequestMessage::GetEntriesPage {
@@ -1424,11 +1555,15 @@ async fn handle_request(
                     message: "local state is not ready".into(),
                 };
             }
-            let all = entries_for_prefix(&state, &prefix);
-            let (entries, next_offset) = page_slice(&all, offset, limit);
+            let (entries, next_offset) = legacy_entries(
+                &state,
+                &prefix,
+                usize::try_from(offset).unwrap_or(usize::MAX),
+                limit.clamp(1, 4096) as usize,
+            );
             ResponseMessage::EntriesPage {
                 request_id,
-                entries: entries.to_vec(),
+                entries,
                 next_offset,
             }
         }
@@ -1575,24 +1710,20 @@ mod tests {
     }
 
     #[test]
-    fn page_slice_walks_and_clamps() {
-        let all: Vec<u32> = (0..10).collect();
-        let (page, next) = page_slice(&all, 0, 4);
-        assert_eq!(page, &[0, 1, 2, 3]);
+    fn legacy_offsets_skip_without_cloning_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(tmp.path().join(i.to_string()), b"x").unwrap();
+        }
+        let state = FolderState::new(tmp.path().to_owned(), "test".into()).unwrap();
+        let (first, next) = legacy_entries(&state, "", 0, 4);
+        assert_eq!(first.len(), 4);
         assert_eq!(next, Some(4));
-        let (page, next) = page_slice(&all, 8, 4);
-        assert_eq!(page, &[8, 9]);
+        let (last, next) = legacy_entries(&state, "/", 8, 4);
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[0].path, "8");
         assert_eq!(next, None);
-        let (page, next) = page_slice(&all, 99, 4);
-        assert!(page.is_empty());
-        assert_eq!(next, None);
-        // Limit clamped to [1, 4096].
-        let (page, _) = page_slice(&all, 0, 0);
-        assert_eq!(page.len(), 1);
-        let big: Vec<u32> = (0..9000).collect();
-        let (page, next) = page_slice(&big, 0, u64::MAX);
-        assert_eq!(page.len(), 4096);
-        assert_eq!(next, Some(4096));
+        assert!(legacy_entries(&state, "", usize::MAX, 4).0.is_empty());
     }
 
     #[test]

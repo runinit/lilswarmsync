@@ -102,20 +102,37 @@ Children are sorted lexicographically by name.
 
 ## RPCs
 
-All RPCs run over a fresh Noise-encrypted TCP connection.
+RPCs use Noise-encrypted TCP connections. Clients reuse idle connections and can retry a failed pooled request on a fresh connection.
 
 | RPC | Purpose |
 |---|---|
 | `Join` | Consume an invite token and return the full member ledger |
 | `GetRoot` | Read a peer's state root, live root, and Lamport clock |
 | `GetPeers` | Read the peer's member ledger (allowed for removed members, so they learn of their removal) |
-| `GetNode` | Read one Merkle tree node by path prefix |
-| `GetEntries` | Read the replicated entries listed in one tree node |
+| `GetNode` | Read a page of entry hashes, child hashes or values for a pinned node, or a whole node for legacy clients |
+| `GetEntriesPage`, `GetEntries` | Legacy offset and whole-node entry requests |
 | `GetObject` | Stream file content by content hash |
 | `GetChunkList` | Stream an object's FastCDC chunk list (36-byte records: `u32` length + BLAKE3) |
 | `GetChunks` | Stream ascending, non-overlapping byte ranges of an object |
 | `KeyJoin` | Join by group-key proof; answered with the ledger and the responder's proof |
 | `Announce` | Deliver a sync-state, filesystem-changed, peers, or endpoints announcement |
+
+A cursor request names the expected node hash, section and last name
+seen. The server seeks past that name and reads at most 256 rows plus
+one lookahead. The client hashes ordered entry and child pages using the
+same encoding as a local node, retaining cursors and digests for changed
+pages. It verifies the node before applying values, fetches the rules
+page first and checks each fetched page against its digest. Each page is
+checked against the current node hash under the server's read lock.
+A changed directory interrupts that pull. Completed batches are durable
+and a later pull starts from current roots.
+
+Old servers ignore the optional page field and reply with a whole Node.
+Only that first response enables the legacy path. Old offset pages are
+checked against the node, and a pre-paging peer that closes on the first
+offset request can still serve a whole entry list. Those whole responses
+remain subject to the 16 MiB message cap. Upgrade both ends for large
+directories.
 
 File content is streamed in encrypted chunks. The sender transmits exactly
 the size announced in its header, even if the file changes underneath it.

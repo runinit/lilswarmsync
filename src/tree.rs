@@ -259,7 +259,7 @@ fn basename(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-fn display_prefix(path: &str) -> String {
+pub(crate) fn display_prefix(path: &str) -> String {
     if path.is_empty() {
         "/".to_string()
     } else {
@@ -305,20 +305,36 @@ pub(crate) fn hash_node(
     entries: &BTreeMap<String, [u8; 32]>,
     children: &BTreeMap<String, [u8; 32]>,
 ) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"lil-node-v1");
-    encode_str(&mut hasher, prefix);
-    for (name, hash) in entries {
-        encode_str(&mut hasher, "entry");
-        encode_str(&mut hasher, name);
-        hasher.update(hash);
+    let mut hash = NodeHasher::new(prefix);
+    for (name, value) in entries {
+        hash.add(false, name, value);
     }
-    for (name, hash) in children {
-        encode_str(&mut hasher, "child");
-        encode_str(&mut hasher, name);
-        hasher.update(hash);
+    for (name, value) in children {
+        hash.add(true, name, value);
     }
-    *hasher.finalize().as_bytes()
+    hash.finish()
+}
+
+/// The same encoding for complete local nodes and streamed remote pages.
+pub(crate) struct NodeHasher(blake3::Hasher);
+
+impl NodeHasher {
+    pub fn new(prefix: &str) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"lil-node-v1");
+        encode_str(&mut hasher, prefix);
+        Self(hasher)
+    }
+
+    pub fn add(&mut self, child: bool, name: &str, hash: &[u8; 32]) {
+        encode_str(&mut self.0, if child { "child" } else { "entry" });
+        encode_str(&mut self.0, name);
+        self.0.update(hash);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
 }
 
 fn encode_str(hasher: &mut blake3::Hasher, value: &str) {

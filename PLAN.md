@@ -258,11 +258,15 @@ unverified. A loopback port change exercises endpoint replacement only.
   a single write lock and 18.31–18.94 ms for a competing loopback GetRoot.
   This isolates 100k empty descendant lookups. Transfers, installs, tree
   updates and persistence are outside this measurement.
-- [ ] **H2 · High (D1).** Each 512-entry page materializes the entire
-  directory, the client buffers all pages and GetNode still hits 16 MiB.
-  Page bounded ranges against a stable node hash, including tree metadata.
-  Test long names and actual encoded sizes above the cap, concurrent
-  changes, old peers and proof the test did not silently use fallback.
+- [x] **H2 · High (D1).** Both Merkle metadata and entry values use
+  256-row sorted ranges pinned to a node hash. Changed-page digests
+  allow streaming verification before installation. The offset protocol
+  remains available for older peers. A 48,001-entry loopback fixture
+  produced 17,580,697-byte node and 20,208,393-byte entry JSON messages
+  against the 16,777,216-byte cap. The paged pull verified the changed
+  bytes and final root with zero legacy reads. Tests cover separate child
+  pages, directory mutation between requests and a simulated old server
+  ignoring the new field. Historical binaries remain untested.
 - [ ] **H3 · Medium.** Bound queued downloads and staged bytes as well
   as active fetches. Test low free space, a failed object in a batch,
   cancellation and independent progress.

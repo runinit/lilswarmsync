@@ -4,9 +4,11 @@
 
 use crate::identity::NodeId;
 use crate::message::TreeHint;
-use crate::rpc::RpcClient;
+use crate::protocol::{PAGE_ROWS, PageRequest, Section};
+use crate::rpc::{LegacyPage, PageReply, RpcClient};
 use crate::state::{Change, EntryKind, FolderState, TreeNode, entry_hash, hex, tree_node_hash};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::tree::{NodeHasher, display_prefix};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -271,9 +273,34 @@ pub async fn reconcile_with_advertised_root(
         downloads: &downloads,
     };
     let mut changes = Vec::new();
-    let mut stack = vec![("".to_string(), remote.state_root)];
-    while let Some((prefix, remote_hash)) = stack.pop() {
-        reconcile_node(&mut ctx, &prefix, remote_hash, &mut changes, &mut stack).await?;
+    let mut stack = vec![Walk::Node(String::new(), remote.state_root)];
+    while let Some(work) = stack.pop() {
+        match work {
+            Walk::Node(prefix, hash) => {
+                reconcile_node(&mut ctx, &prefix, hash, &mut changes, &mut stack).await?
+            }
+            Walk::Children(prefix, page) => {
+                let PageReply::Hashes(items, _) =
+                    rpc.node_page(peer, &prefix, page.request).await?
+                else {
+                    return Err(io::Error::other("missing child page"));
+                };
+                let mut digest = NodeHasher::new(&prefix);
+                for (name, hash) in &items {
+                    digest.add(true, name, hash);
+                }
+                if digest.finish() != page.digest {
+                    return Err(io::Error::other("child page changed"));
+                }
+                let state = state.read().await;
+                let local = state.tree().nodes.get(&prefix);
+                for (name, hash) in items {
+                    if local.and_then(|n| n.children.get(&name)) != Some(&hash) {
+                        stack.push(Walk::Node(join_path(&prefix, &name), hash));
+                    }
+                }
+            }
+        }
     }
 
     // Recheck the paths of accepted deletions for surviving local edits.
@@ -311,53 +338,134 @@ struct ReconcileContext<'a> {
     downloads: &'a DownloadCoordinator,
 }
 
+enum Walk {
+    Node(String, [u8; 32]),
+    Children(String, ChangedPage),
+}
+
+struct ChangedPage {
+    request: PageRequest,
+    digest: [u8; 32],
+}
+
 async fn reconcile_node(
     ctx: &mut ReconcileContext<'_>,
     prefix: &str,
-    expected_remote_hash: [u8; 32],
+    hash: [u8; 32],
     changes: &mut Vec<Change>,
-    stack: &mut Vec<(String, [u8; 32])>,
+    stack: &mut Vec<Walk>,
 ) -> io::Result<()> {
-    let local_node = {
-        let state = ctx.state.read().await;
-        state.node(prefix)
-    };
-    if local_node
-        .as_ref()
-        .is_some_and(|node| node.hash == expected_remote_hash)
+    if ctx
+        .state
+        .read()
+        .await
+        .tree()
+        .nodes
+        .get(prefix)
+        .is_some_and(|n| n.hash == hash)
     {
         return Ok(());
     }
-
-    let remote_node = match ctx.hinted_nodes.get(prefix, expected_remote_hash) {
-        Some(node) => node,
-        None => ctx.rpc.get_node(ctx.peer, prefix).await?.ok_or_else(|| {
-            io::Error::other(format!(
-                "peer {} did not return node for prefix {prefix:?}",
-                ctx.peer
-            ))
-        })?,
-    };
-    if remote_node.hash != expected_remote_hash {
-        return Err(io::Error::other(format!(
-            "peer {} returned stale node {}: expected {}, got {}",
-            ctx.peer,
-            remote_node.prefix,
-            hex(expected_remote_hash),
-            hex(remote_node.hash)
-        )));
+    // Hints fit in a small announcement. Use their verified hashes
+    // directly if no entry values are needed.
+    if let Some(hint) = ctx.hinted_nodes.get(prefix, hash) {
+        let state = ctx.state.read().await;
+        let local = state.tree().nodes.get(prefix);
+        if local.is_some_and(|n| n.entries == hint.entries) {
+            queue_changed_children(prefix, local, &hint, stack);
+            return Ok(());
+        }
     }
-
-    // When this node's own entries are unchanged and only a child
-    // directory differs, fetching every entry here would be a wasted
-    // round trip (the common case while walking towards one edit).
-    let entries_unchanged = local_node
-        .as_ref()
-        .is_some_and(|local| local.entries == remote_node.entries);
-    if !entries_unchanged {
-        reconcile_entries(ctx, prefix, local_node.as_ref(), &remote_node, changes).await?;
+    // Verify the complete canonical node before applying any part. Retain
+    // one cursor and digest per changed page, never all its rows.
+    let mut node = NodeHasher::new(&display_prefix(prefix));
+    let mut changed = Vec::new();
+    for section in [Section::Entries, Section::Children] {
+        let child = section == Section::Children;
+        let mut request = PageRequest {
+            hash,
+            section,
+            after: None,
+        };
+        loop {
+            let reply = ctx.rpc.node_page(ctx.peer, prefix, request.clone()).await?;
+            let (items, more) = match reply {
+                PageReply::Legacy(remote) => {
+                    if remote.prefix != display_prefix(prefix)
+                        || remote.hash != hash
+                        || tree_node_hash(&remote) != hash
+                    {
+                        return Err(io::Error::other("stale legacy node"));
+                    }
+                    let local = ctx.state.read().await.node(prefix);
+                    if local.as_ref().is_none_or(|n| n.entries != remote.entries) {
+                        reconcile_legacy(ctx, prefix, local.as_ref(), &remote, changes).await?;
+                    }
+                    queue_changed_children(prefix, local.as_ref(), &remote, stack);
+                    return Ok(());
+                }
+                PageReply::Hashes(items, more) => (items, more),
+                PageReply::Values(_) => return Err(io::Error::other("expected directory hashes")),
+            };
+            let mut digest = NodeHasher::new(prefix);
+            let mut differs = false;
+            let mut rules = false;
+            {
+                let state = ctx.state.read().await;
+                let local = state
+                    .tree()
+                    .nodes
+                    .get(prefix)
+                    .map(|n| if child { &n.children } else { &n.entries });
+                for (name, value) in &items {
+                    node.add(child, name, value);
+                    digest.add(child, name, value);
+                    differs |= local.and_then(|m| m.get(name)) != Some(value);
+                    rules |= prefix.is_empty() && name == crate::ignore::IGNORE_FILE_NAME;
+                }
+            }
+            if differs {
+                let page = ChangedPage {
+                    request: request.clone(),
+                    digest: digest.finish(),
+                };
+                if child {
+                    stack.push(Walk::Children(prefix.to_owned(), page));
+                } else if rules {
+                    // Rules can sort after a full page of punctuation names.
+                    changed.insert(0, page);
+                } else {
+                    changed.push(page);
+                }
+            }
+            if !more {
+                break;
+            }
+            request.after = items.into_iter().last().map(|(name, _)| name);
+        }
     }
-    queue_changed_children(prefix, local_node.as_ref(), &remote_node, stack);
+    if node.finish() != hash {
+        return Err(io::Error::other("directory hash mismatch"));
+    }
+    for mut page in changed {
+        page.request.section = Section::Values;
+        let PageReply::Values(entries) = ctx.rpc.node_page(ctx.peer, prefix, page.request).await?
+        else {
+            return Err(io::Error::other("missing entry page"));
+        };
+        let mut digest = NodeHasher::new(prefix);
+        for entry in &entries {
+            let name = entry.path.rsplit('/').next().unwrap_or_default();
+            if entry.path != join_path(prefix, name) {
+                return Err(io::Error::other("entry outside requested directory"));
+            }
+            digest.add(false, name, &entry_hash(entry));
+        }
+        if digest.finish() != page.digest {
+            return Err(io::Error::other("entry page changed"));
+        }
+        apply_page(ctx, entries, changes).await?;
+    }
     Ok(())
 }
 
@@ -426,46 +534,71 @@ async fn apply_ignore_file(
     Ok(())
 }
 
-async fn reconcile_entries(
+async fn reconcile_legacy(
     ctx: &mut ReconcileContext<'_>,
     prefix: &str,
     local_node: Option<&TreeNode>,
     remote_node: &TreeNode,
     changes: &mut Vec<Change>,
 ) -> io::Result<()> {
-    // Phase 1: fetch all entry metadata for this node in one round trip, then
-    // filter to the entries that actually differ from local.
-    let all_remote: HashMap<String, crate::state::Entry> = ctx
-        .rpc
-        .get_entries(ctx.peer, prefix)
-        .await?
-        .into_iter()
-        .map(|e| (e.path.clone(), e))
-        .collect();
-
-    let mut to_apply: Vec<crate::state::Entry> = Vec::new();
-    for (name, remote_hash) in &remote_node.entries {
-        if local_node
-            .and_then(|node| node.entries.get(name))
-            .is_some_and(|local_hash| local_hash == remote_hash)
-        {
-            continue;
+    // The old Node already holds all hashes. Keep offsets only for pages
+    // that differ, and process the rules page first even on legacy peers.
+    let mut offsets = Vec::new();
+    let mut expected = remote_node.entries.iter();
+    for offset in (0..remote_node.entries.len()).step_by(PAGE_ROWS) {
+        let mut changed = false;
+        let mut rules = false;
+        for (name, hash) in expected.by_ref().take(PAGE_ROWS) {
+            changed |= local_node.and_then(|n| n.entries.get(name)) != Some(hash);
+            rules |= prefix.is_empty() && name == crate::ignore::IGNORE_FILE_NAME;
         }
-        let path = join_path(prefix, name);
-        let remote_entry = all_remote.get(&path).ok_or_else(|| {
-            io::Error::other(format!("peer {} did not return entry {path}", ctx.peer))
-        })?;
-        if entry_hash(remote_entry) != *remote_hash {
-            return Err(io::Error::other(format!(
-                "peer {} returned stale entry {path}: expected {}, got {}",
-                ctx.peer,
-                hex(*remote_hash),
-                hex(entry_hash(remote_entry))
-            )));
+        if changed {
+            if rules {
+                offsets.insert(0, offset)
+            } else {
+                offsets.push(offset)
+            }
         }
-        to_apply.push(remote_entry.clone());
     }
+    for (i, offset) in offsets.into_iter().enumerate() {
+        let (values, start, len) = match ctx
+            .rpc
+            .legacy_page(ctx.peer, prefix, offset, i == 0)
+            .await?
+        {
+            LegacyPage::Page(entries) => (
+                entries,
+                offset,
+                PAGE_ROWS.min(remote_node.entries.len() - offset),
+            ),
+            LegacyPage::All(mut entries) => {
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+                (entries, 0, remote_node.entries.len())
+            }
+        };
+        if values.len() != len
+            || values
+                .iter()
+                .zip(remote_node.entries.iter().skip(start))
+                .any(|(e, (name, hash))| {
+                    e.path != join_path(prefix, name) || entry_hash(e) != *hash
+                })
+        {
+            return Err(io::Error::other("legacy directory changed while paging"));
+        }
+        apply_page(ctx, values, changes).await?;
+        if len == remote_node.entries.len() {
+            break;
+        }
+    }
+    Ok(())
+}
 
+async fn apply_page(
+    ctx: &mut ReconcileContext<'_>,
+    mut to_apply: Vec<crate::state::Entry>,
+    changes: &mut Vec<Change>,
+) -> io::Result<()> {
     if let Some(i) = to_apply
         .iter()
         .position(|entry| entry.path == crate::ignore::IGNORE_FILE_NAME)
@@ -731,23 +864,12 @@ fn queue_changed_children(
     prefix: &str,
     local_node: Option<&TreeNode>,
     remote_node: &TreeNode,
-    stack: &mut Vec<(String, [u8; 32])>,
+    stack: &mut Vec<Walk>,
 ) {
-    let child_names: BTreeSet<String> = remote_node.children.keys().cloned().collect();
-    for name in child_names {
-        let remote_hash = remote_node
-            .children
-            .get(&name)
-            .copied()
-            .expect("name came from remote children");
-        if local_node
-            .and_then(|node| node.children.get(&name))
-            .is_some_and(|local_hash| *local_hash == remote_hash)
-        {
-            continue;
+    for (name, hash) in &remote_node.children {
+        if local_node.and_then(|n| n.children.get(name)) != Some(hash) {
+            stack.push(Walk::Node(join_path(prefix, name), *hash));
         }
-        let child_prefix = join_path(prefix, &name);
-        stack.push((child_prefix, remote_hash));
     }
 }
 
@@ -1373,7 +1495,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn flat_directory_spanning_multiple_entry_pages_syncs() {
-        // 1100 files in one directory = three 512-entry pages.
+        // Cross multiple hash and value pages.
         let files: Vec<(String, String)> = (0..1100)
             .map(|i| (format!("flat/file-{i:04}.txt"), format!("c{i}")))
             .collect();
@@ -1383,11 +1505,12 @@ mod tests {
         a.trust(&b).await;
         b.trust(&a).await;
 
-        let entries = rpc.get_entries(a.id, "flat").await.unwrap();
-        assert_eq!(entries.len(), 1100);
-
         let changes = b.pull(&rpc, &a).await;
         assert!(changes.len() >= 1100, "got {} changes", changes.len());
+        assert_eq!(
+            rpc.legacy_reads.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
         assert_eq!(b.read("flat/file-0000.txt"), "c0");
         assert_eq!(b.read("flat/file-1099.txt"), "c1099");
         assert_eq!(
@@ -1471,6 +1594,132 @@ mod tests {
         };
         let err = rpc.announce(a.id, message).await.unwrap_err();
         assert!(!err.to_string().contains("not a group member"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paged_node_exceeds_both_legacy_wire_limits() {
+        use crate::protocol::ResponseMessage;
+        use crate::transport::MAX_BLOB_BYTES;
+        let a = TestNode::start(&[("z-last".into(), "real bytes".into())]).await;
+        let b = TestNode::start(&[]).await;
+        a.trust(&b).await;
+        let rpc = b.client_for(&a).await;
+        // Only one file requires transfer, even though comparing the
+        // directory needs many pages of long, valid component names.
+        let mut entries: Vec<_> = (0..48_000)
+            .map(|n| {
+                let mut e = test_entry(&format!("{n:06}-{}", "x".repeat(240)), 1);
+                e.kind = EntryKind::Tombstone;
+                e.content_hash = None;
+                e.size = 0;
+                e
+            })
+            .collect();
+        b.state
+            .write()
+            .await
+            .seed_test_index(entries.iter().cloned());
+        entries.push(a.state.read().await.entry("z-last").unwrap());
+        a.state
+            .write()
+            .await
+            .seed_test_index(entries.iter().cloned());
+        let node = a.state.read().await.node("");
+        let node_bytes = serde_json::to_vec(&ResponseMessage::Node {
+            request_id: 1,
+            node,
+        })
+        .unwrap()
+        .len();
+        let value_bytes = serde_json::to_vec(&ResponseMessage::Entries {
+            request_id: 1,
+            entries,
+        })
+        .unwrap()
+        .len();
+        eprintln!("legacy node={node_bytes} entries={value_bytes} cap={MAX_BLOB_BYTES}");
+        assert!(node_bytes > MAX_BLOB_BYTES && value_bytes > MAX_BLOB_BYTES);
+        let changes = b.pull(&rpc, &a).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(b.read("z-last"), "real bytes");
+        assert_eq!(
+            a.state.read().await.root_hash(),
+            b.state.read().await.root_hash()
+        );
+        assert_eq!(
+            rpc.legacy_reads.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cursor_rejects_changes_and_legacy_node_is_explicit() {
+        use crate::protocol::PAGE_ROWS;
+        let files: Vec<_> = (0..PAGE_ROWS + 2)
+            .map(|i| (format!("d{i:03}/file"), "kept".into()))
+            .collect();
+        let a = TestNode::start(&files).await;
+        let b = TestNode::start(&[]).await;
+        let mut rpc = b.client_for(&a).await;
+        a.trust(&b).await;
+        let hash = a.state.read().await.root_hash();
+        let mut cursor = PageRequest {
+            hash,
+            section: Section::Children,
+            after: None,
+        };
+        let PageReply::Hashes(first, true) = rpc.node_page(a.id, "", cursor.clone()).await.unwrap()
+        else {
+            panic!("missing first page")
+        };
+        cursor.after = Some(first.last().unwrap().0.clone());
+        let PageReply::Hashes(last, false) = rpc.node_page(a.id, "", cursor.clone()).await.unwrap()
+        else {
+            panic!("missing continuation")
+        };
+        assert_eq!(first.len(), PAGE_ROWS);
+        assert_eq!(last.len(), 2);
+        assert!(first.last().unwrap().0 < last[0].0);
+        std::fs::write(a.root.join("added"), b"changed").unwrap();
+        a.rescan().await;
+        for section in [Section::Entries, Section::Children, Section::Values] {
+            cursor.section = section;
+            let Err(err) = rpc.node_page(a.id, "", cursor.clone()).await else {
+                panic!("accepted stale cursor")
+            };
+            assert!(err.to_string().contains("stale directory"));
+        }
+        assert_eq!(
+            rpc.legacy_reads.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        rpc.legacy_server = true;
+        let PageReply::Legacy(node) = rpc
+            .node_page(
+                a.id,
+                "",
+                PageRequest {
+                    hash: a.state.read().await.root_hash(),
+                    section: Section::Entries,
+                    after: None,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("old server did not return Node")
+        };
+        assert_eq!(node.children.len(), PAGE_ROWS + 2);
+        let old = TestNode::start(&[("note".into(), "legacy".into())]).await;
+        old.trust(&b).await;
+        let mut rpc = b.client_for(&old).await;
+        rpc.legacy_server = true;
+        b.pull(&rpc, &old).await;
+        assert_eq!(b.read("note"), "legacy");
+        assert_eq!(
+            rpc.legacy_reads.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     /// Isolate index lookup from transfers, filesystem writes and tree updates.

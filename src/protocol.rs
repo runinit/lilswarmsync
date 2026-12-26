@@ -8,6 +8,24 @@ use crate::message::GossipMessage;
 use crate::state::{Entry, TreeNode};
 use serde::{Deserialize, Serialize};
 
+/// One fixed-size section in canonical Merkle order. Every continuation
+/// seeks strictly past the previous name and pins the same directory hash.
+pub const PAGE_ROWS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Section {
+    Entries,
+    Children,
+    Values,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageRequest {
+    pub hash: [u8; 32],
+    pub section: Section,
+    pub after: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RequestMessage {
     Join {
@@ -30,6 +48,9 @@ pub enum RequestMessage {
     GetNode {
         request_id: u64,
         prefix: String,
+        // Old servers ignore this field and return an ordinary Node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<PageRequest>,
     },
     GetEntries {
         request_id: u64,
@@ -99,6 +120,12 @@ pub enum ResponseMessage {
     Node {
         request_id: u64,
         node: Option<TreeNode>,
+    },
+    NodePage {
+        request_id: u64,
+        hash: [u8; 32],
+        items: Vec<(String, [u8; 32])>,
+        more: bool,
     },
     Entries {
         request_id: u64,
