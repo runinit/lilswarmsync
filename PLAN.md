@@ -1,15 +1,170 @@
-# Hardening plan: stability, performance, durability
+# Hardening plan for server testing
 
-Status: implemented on branch `phase0-server-test` (Phases A–C, D0,
-D1, D3, D4 as commits; D2 delivered as the DESIGN.md persistence
-section, code deferred — D0 showed index rewrites are noise at the
-100k-entry target scale). Deviations: A1 needed major crypto bumps
-(ed25519-dalek 3, snow 0.10) because RUSTSEC-2026-0620 is only fixed
-in curve25519-dalek 5.1. Base: `ce3da5d`.
-Source: full-code audit (all 24 modules, Phase 0 diff, live probes).
-Until Phase B is done, lilswarmsync holds test data only.
+**Active work on `phase0-server-test`. Use disposable test data only.**
+The review of `0fa8025` covered all 24 modules and 31 commits since
+`8a8bffa`. It reopened B1, B2 and C4. The original A–D plan follows
+as history. The gates below supersede its readiness and performance
+claims. A completed code change and acceptance on a Swarm are separate
+milestones.
 
-## Goal
+At the review baseline, 131 unit tests, one lifecycle test, formatting,
+all-target Clippy and all 11 smoke scenarios passed. Cargo audit reported
+zero vulnerabilities and five warnings. Recheck those warnings, including
+bincode, Tokio and pin-project-lite in the normal Linux tree. Additional
+local probes still found lost data and false acknowledgements. In every
+test compare actual bytes, paths and metadata against an independent
+expected manifest. Compare stored versions after restart as well.
+Matching roots alone can hide damage.
+
+## E — Data integrity and readiness
+
+Start here. Each item gets a focused regression and a small commit.
+An unchecked item still needs work. The failure examples in E–G were
+observed on disposable local nodes unless marked as inspection.
+
+- [ ] **E1 · P0 · Reject incomplete full transfers.** A 70,000-byte write
+  under a 65,536-byte receiver limit returned success. The normal watcher
+  propagated the shorter file back to the writer. Flush pending writes,
+  check the actual length and sync the file before install, including
+  full fallback from delta. Inject single-frame and final-frame failures
+  on new and existing files. Require failed acknowledgement, intact
+  source and old destination, unchanged receiver index, no leaked temps
+  and a successful retry after lifting the limit.
+- [ ] **E2 · P1 · Bind hashes to verified observations (B2).** Replacing an
+  open 192 MiB file with the same size, mode and mtime left the old hash
+  cached for the new inode through two full rescans. Hash an open handle,
+  check identity and changes around the read and against the final path.
+  Record only the validated metadata. Retire potentially poisoned v2
+  caches. Force a replacement during hashing and verify a fresh scan
+  and cache reload against the replacement bytes.
+- [ ] **E3 · P1 · Surface scan errors.** Invalid UTF-8 in `.nolil` caused
+  rescan and flush to succeed with stale bytes. Propagate scanner errors
+  and incomplete observations through both commands. Test an unreadable
+  or malformed ignore file, unstable paths, recovery and actual peer bytes.
+- [ ] **E4 · P1 · Separate liveness from readiness (C4).** On restart a
+  missing file passed wait before the scan finished. Keep ping responsive.
+  Exclude startup, deferred and failed scan state from successful barriers,
+  root reports and GC until a successful full scan. Exercise both ends
+  over real sockets. Never log successful completion for a deferred scan.
+- [ ] **E5 · P1 · Make persistence failures visible (B1/B4).** Blocking
+  the receiver's index rename still let the source flush succeed. A
+  subsequent unchanged scan never retried. Require a durable retry before
+  acknowledging. Test index, clock and watermark failures and recovery.
+  By inspection, directory open/sync errors are ignored, metadata follows
+  the receive file sync and identity creation ignores directory errors.
+  Check actual surviving parent directories, file and directory metadata,
+  identity and state-file ordering. Exercise failed writes separately
+  from process kills and real power loss.
+
+## F — Convergence and recovery
+
+- [ ] **F1 · P1 · Define subtree conflict semantics.** A v3 directory
+  deletion with v4 child deletion removed a v6 child edit by generating
+  a v7 tombstone. Resolve descendants before destructive pruning, retain
+  newer data or a conflict copy, test both pull orders and include
+  directory-to-file and symlink replacements.
+- [ ] **F2 · P1 · Prevent stale snapshot resurrection.** Restoring an
+  acknowledged peer's pre-delete state after GC brought a v1 file back.
+  Document clean reseeding and quarantine stale restores. Design path-level
+  delete history or an enforced rejoin checkpoint. Reject stale live
+  versions while permitting unrelated older files from the same origin.
+- [ ] **F3 · P1 · Reconcile newly ignored files.** A missing, previously
+  indexed ignored file blocked an unrelated file on a new replica.
+  Separate local exclusions from transferable live state. Preserve
+  existing remote data, make independent transfers progress, report
+  incomplete convergence and test joins and rule changes.
+- [ ] **F4 · P2 · Align scan, watch and receive rules.** A Unix name with
+  a backslash was advertised but rejected silently. The README example
+  for `build/` and `!build/keep.txt` lost the exception during traversal.
+  Unify path validation and ignore semantics, including directory-only
+  rules and invalid names, and assert identical full and incremental
+  manifests with useful warnings.
+
+## G — Handoff and operations
+
+- [ ] **G1 · P1 · Require a writer checkpoint.** With four fully connected
+  nodes at v1, C/D stopped, A flushed v2 to B with `--peers 1`. After
+  switching the running pair, C matched D at v1 and wait passed. Count
+  only acknowledgements for one state, return that exact checkpoint and
+  let a destination require it. Test non-overlapping groups, mixed old
+  and current replies, GC and timeouts. Define mixed-version behavior
+  before changing the protocol. Until then quiesce the writer and verify
+  destination bytes and final sequence number independently.
+- [ ] **G2 · P2 · Bind stop to a folder.** A stale PID for another live
+  daemon stopped the wrong volume. Verify control socket or lock ownership
+  and process lifetime, keep PID cleanup under the owning lock and test
+  two simultaneous folders and a replacement process.
+- [ ] **G3 · P2 · Distinguish membership, routing and freshness.** Four
+  nodes sharing one seed learned all IDs without a full address mesh.
+  A chain timed out at one of three matches. Test single, chained and
+  exhaustive seeds, address changes and stale reports. Introduce verified
+  routes or document the full-seed requirement. Show last contact and
+  degraded status independently of address presence or an old root.
+
+## H — Algorithm and load work from source inspection
+
+- [ ] **H1 · High.** Replace the per-received-file full descendant search
+  with a bounded sorted prefix range. A flat 100k import implies about
+  five billion key visits. Check adjacent prefixes and tombstones, then
+  measure CPU, lock time and GetRoot latency.
+- [ ] **H2 · High (D1).** Each 512-entry page materializes the entire
+  directory, the client buffers all pages and GetNode still hits 16 MiB.
+  Page bounded ranges against a stable node hash, including tree metadata.
+  Test long names and actual encoded sizes above the cap, concurrent
+  changes, old peers and proof the test did not silently use fallback.
+- [ ] **H3 · Medium.** Bound queued downloads and staged bytes as well
+  as active fetches. Test low free space, a failed object in a batch,
+  cancellation and independent progress.
+- [ ] **H4 · Medium (D0/D2).** Both incremental trees regroup all entries,
+  the cache and index are whole snapshots and sync saves again. Measure
+  repeated single-file edits, bytes and fsyncs per batch. Remove redundant
+  saves with crash tests. Keep the journal decision provisional. A
+  single pair of full scans cannot isolate write cost or justify a
+  fixed 1M-entry threshold.
+- [ ] **H5 · Medium (C2/C3/D4).** Bound the raw watcher queue and outgoing
+  fanout. Include discovery, retries and headers when evaluating total
+  stall time under the global gate. Run the missing 50-edit burst with
+  an offline peer, measure memory and announcement delay, and verify
+  overflow repair and final content.
+
+## I — Evidence and release gates
+
+- [ ] **I1.** Give both scripts private temporary subdirectories. Never
+  remove caller-selected directories. Bound startup, check child liveness,
+  fail on byte or manifest mismatch and exercise daemon fault checks in CI.
+- [ ] **I2.** Profile unique and duplicate small files and non-repeating
+  large data with repeated warm, incremental, initial sync and 256 MiB
+  and 2 GiB delta runs. Separate CPU, disk, lock and network costs.
+  Record sample counts and environment. The prior 76 s run did not
+  isolate per-file network latency. Repeat on representative servers.
+- [ ] **I3.** Correct DESIGN.md hash fields, byte order, pooled connections,
+  paging and GC limits. Document shared secret storage and rotation in
+  SECURITY.md. Align README and the Swarm guide with actual readiness,
+  handoff, ignore, discovery and restore semantics.
+- [ ] **I4.** On isolated Swarm volumes verify reachable task addresses
+  and identities, root-to-root ownership, writable app directories,
+  privileged chown and historical mtime set before indexing. Include
+  restart with a new IP, partition, verified migration, drain and clean
+  reseed. Confirm eviction on every survivor before reactivation and
+  exercise key rotation. Preserve the build ID, diagnostics and teardown
+  instructions. Test power interruption separately from kill -9.
+
+**Acceptance order.** Run focused tests, locked suite, format and
+all-target Clippy for each code step. Run the local smoke and fault suite
+before a server trial. Require E, F and the handoff guarantees in G,
+independent backups and acceptance on disposable volumes before real
+application data. Track hosted CI, container, actual Swarm and power-loss
+evidence separately. Keep one writable application instance at a time.
+
+## Historical A–D plan and findings
+
+The original baseline was `ce3da5d`. A–C and D0/D1/D3/D4 landed as
+code. D2 was a design decision. A1 required ed25519-dalek 3 and snow
+0.10 to pick up curve25519-dalek 5.1. C4 superseded the 15-minute
+healthcheck stopgap. The following records the original intent and
+estimates, including assumptions superseded above.
+
+### Goal
 
 Close every finding from the audit in risk order: first make the Swarm
 test honest and reproducible, then make synced data survive crashes and
@@ -17,7 +172,7 @@ edits the scanner can miss, then remove the stalls that show up under
 load, and only then chase scale. No wire-protocol or index-format breaks
 in Phases A–C, so a rolling Swarm update stays possible throughout.
 
-## Success Criteria
+### Success Criteria
 
 - All existing tests, the two-node smoke test, and new regression tests
   pass; `cargo fmt --check` and `cargo clippy -- -D warnings` are clean;
@@ -36,7 +191,7 @@ in Phases A–C, so a rolling Swarm update stays possible throughout.
   `phase0-server-test` (assumption, see Risks), continuing the Phase 0
   one-commit-per-item pattern.
 
-## Approach
+### Approach
 
 Key decisions, with the alternatives considered:
 
@@ -86,7 +241,7 @@ Key decisions, with the alternatives considered:
   assumed test scale (see Risks). D0 builds the benchmark before any
   redesign is chosen.
 
-## Findings map
+### Findings map
 
 | ID | Finding (audit) | Sev. | Step |
 |---|---|---|---|
@@ -111,12 +266,12 @@ Key decisions, with the alternatives considered:
 | V3 | No CI test workflow; clippy fails on current stable | Med | A2, A4 |
 | R1 | Test-guide and README overpromise (conflicts, empty dirs) | Med | A3 |
 
-## Steps
+### Steps
 
 Sizes: S = under an hour, M = a few hours, L = a day or more.
 Each step is one commit and ships with its test named below.
 
-### Phase A — before the Swarm test (honesty and hygiene)
+#### Phase A — before the Swarm test (honesty and hygiene)
 
 - **A1. Dependency bumps (S).** `cargo update` for `curve25519-dalek`
   (RUSTSEC-2026-0620), `snow` to the fixed 0.9.x (RUSTSEC-2026-0626),
@@ -154,7 +309,7 @@ Each step is one commit and ships with its test named below.
 Gate A: full test suite + clippy + fmt + `cargo audit` clean for
 shipped crates; image builds; smoke test 11/11.
 
-### Phase B — before real data (durability)
+#### Phase B — before real data (durability)
 
 - **B1. Fsync directories touched by remote applies (M).** In
   `src/state.rs`, collect parent directories dirtied by a batch in
@@ -190,7 +345,7 @@ after restart, both nodes converge to the sender's content with no
 extra version of the old content (observe via `dump-state` lamport
 and origin).
 
-### Phase C — stability under load
+#### Phase C — stability under load
 
 - **C1. Small socket and timeout fixes (S).** `TCP_NODELAY` on both
   connect and accept paths in `src/transport.rs` / `src/rpc.rs`. An
@@ -238,7 +393,7 @@ scan), `ping` answers within 1 s of process start, where today it
 waits for the whole scan; write-burst convergence without
 stale-node warning spam.
 
-### Phase D — scale (after the first Swarm run; gated on D0)
+#### Phase D — scale (after the first Swarm run; gated on D0)
 
 - **D0. Benchmark harness (M).** A script under `scripts/` that
   generates 100k small files and a few large files, then records
@@ -284,7 +439,7 @@ stale-node warning spam.
 - **State dir outside the synced volume, `--advertise-addr`**:
   carried over from the earlier Phase 2 list; unchanged priority.
 
-## Validation Plan
+### Validation Plan
 
 - Per step: the test named in the step, then `cargo test`,
   `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`.
@@ -303,7 +458,7 @@ stale-node warning spam.
 - Highest-risk validation: Gate B's kill -9 convergence check,
   because it is the only end-to-end evidence for finding D1.
 
-## Risks / Open Questions
+### Risks / Open Questions
 
 - **Assumption: work stacks on `phase0-server-test`** (currently
   unpushed, at `ce3da5d`), one commit per step. If Phase 0 is
@@ -328,5 +483,3 @@ stale-node warning spam.
   protocol nor the `entries.bin` format, so mixed old/new daemons
   keep syncing throughout. Phase D is the exception by design: D1
   is additive on the wire and D2 migrates the index format.
-
-
