@@ -549,60 +549,6 @@ pub fn daemonize() -> io::Result<()> {
 }
 
 #[cfg(unix)]
-pub fn stop_cmd(state_dir: &Path) -> io::Result<()> {
-    let pid_path = state_dir.join(PID_FILE);
-    let contents = fs::read_to_string(&pid_path)
-        .map_err(|_| io::Error::other("daemon is not running (no PID file found)"))?;
-    let pid: libc::pid_t = contents
-        .trim()
-        .parse()
-        .map_err(|_| io::Error::other("invalid PID file"))?;
-
-    // Never signal a pid that is not provably the daemon: pids get
-    // recycled, and a stale file must not become a way to kill an
-    // unrelated process.
-    match process_is_lilswarmsync(pid) {
-        Some(true) => {}
-        Some(false) => {
-            return Err(io::Error::other(format!(
-                "PID file names process {pid}, which is not lilswarmsync; not signalling it \
-                 (remove {} if it is stale)",
-                pid_path.display()
-            )));
-        }
-        None => {
-            return Err(io::Error::other(format!(
-                "cannot verify that process {pid} is lilswarmsync; not signalling it \
-                 (stop it by hand if it is the daemon)"
-            )));
-        }
-    }
-
-    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            let _ = fs::remove_file(&pid_path);
-            return Err(io::Error::other(
-                "daemon is not running (stale PID file removed)",
-            ));
-        }
-        return Err(err);
-    }
-    let _ = fs::remove_file(&pid_path);
-    println!("stopped {pid}");
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn stop_cmd(_state_dir: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "lilswarmsync stop is not supported on this platform",
-    ))
-}
-
-#[cfg(unix)]
 pub fn acquire_daemon_lock(state_dir: &Path) -> io::Result<fs::File> {
     let lock_path = state_dir.join("daemon.lock");
     let file = fs::OpenOptions::new()
@@ -688,8 +634,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn stop_refuses_to_signal_a_non_daemon_pid() {
+    #[tokio::test]
+    async fn stop_refuses_to_signal_a_non_daemon_pid() {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".lil");
         fs::create_dir(&state_dir).unwrap();
@@ -701,8 +647,15 @@ mod tests {
         assert_eq!(process_is_lilswarmsync(ppid), Some(false));
         fs::write(state_dir.join(PID_FILE), ppid.to_string()).unwrap();
 
-        let err = stop_cmd(&state_dir).unwrap_err();
-        assert!(err.to_string().contains("not lilswarmsync"), "{err}");
+        let err = crate::control::stop(tmp.path()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("no daemon control socket"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(state_dir.join(PID_FILE)).unwrap(),
+            ppid.to_string()
+        );
     }
 
     #[test]

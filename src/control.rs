@@ -11,6 +11,7 @@
 //! * `{"cmd":"ping"}`: answered at once without touching sync state; for
 //!   health checks.
 //! * `{"cmd":"status"}`: the same live snapshot as `.lil/status.json`.
+//! * `stop`: the background owner accepts its own PID and folder device/inode.
 //! * `{"cmd":"rescan"}`: scan the whole folder now and announce changes.
 //! * `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`: rescan, then wait
 //!   until at least `min_peers` active peers (default: all, and at least
@@ -67,6 +68,10 @@ const CLIENT_TIMEOUT_RESCAN: Duration = Duration::from_secs(3600);
 pub enum ControlRequest {
     Ping,
     Status,
+    Stop {
+        pid: u32,
+        folder: [u64; 2],
+    },
     Rescan,
     Flush {
         #[serde(default)]
@@ -152,19 +157,32 @@ async fn serve(stream: UnixStream, shared: &DaemonShared, info: &DaemonInfo) -> 
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control request read timed out"))??;
-    let response = match serde_json::from_str::<ControlRequest>(line.trim()) {
+    let request = serde_json::from_str::<ControlRequest>(line.trim());
+    let stopping = matches!(request, Ok(ControlRequest::Stop { .. }));
+    let response = match request {
         Ok(request) => handle(request, shared, info).await,
         Err(err) => json!({ "ok": false, "error": format!("bad request: {err}") }),
     };
     let mut bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
     bytes.push(b'\n');
     write.write_all(&bytes).await?;
-    write.shutdown().await
+    write.shutdown().await?;
+    // Reply before waking the shutdown loop, which tears down this runtime.
+    if stopping && response["ok"] == true {
+        shared.stop_requested.notify_one();
+    }
+    Ok(())
 }
 
 async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInfo) -> Value {
     match request {
         ControlRequest::Ping => json!({ "ok": true }),
+        ControlRequest::Stop { pid, folder } => {
+            if pid != std::process::id() || shared.stop_folder != Some(folder) {
+                return json!({"ok": false, "error": "PID or folder does not match this background daemon"});
+            }
+            json!({"ok": true, "stopping": pid})
+        }
         ControlRequest::Status => {
             let status = crate::live::collect(shared, info).await;
             json!({ "ok": true, "status": status })
@@ -408,7 +426,7 @@ async fn probe(
 /// Without this, a wedged daemon hangs the CLI forever.
 fn client_timeout(request: &ControlRequest) -> Duration {
     match request {
-        ControlRequest::Ping => CLIENT_TIMEOUT_PING,
+        ControlRequest::Ping | ControlRequest::Stop { .. } => CLIENT_TIMEOUT_PING,
         ControlRequest::Status => CLIENT_TIMEOUT_STATUS,
         ControlRequest::Rescan => CLIENT_TIMEOUT_RESCAN,
         ControlRequest::Flush { timeout_ms, .. }
@@ -431,9 +449,52 @@ pub async fn request(folder: &Path, request: &ControlRequest) -> io::Result<Valu
         })?
 }
 
+pub(crate) fn folder_id(folder: &Path) -> io::Result<[u64; 2]> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(folder)?;
+    Ok([metadata.dev(), metadata.ino()])
+}
+
+/// Connect before reading the PID. This stream can only reach this
+/// listener's lifetime, even if both the pathname and PID are reused.
+pub async fn stop(folder: &Path) -> io::Result<()> {
+    tokio::time::timeout(CLIENT_TIMEOUT_PING, async {
+        let id = folder_id(folder)?;
+        let stream = connect(folder).await?;
+        let path = folder
+            .join(crate::ignore::STATE_DIR)
+            .join(crate::commands::PID_FILE);
+        let pid = std::fs::read_to_string(&path)
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot read background daemon PID at {}: {err}",
+                        path.display()
+                    ),
+                )
+            })?
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| io::Error::other("invalid background daemon PID"))?;
+        let reply = exchange(stream, &ControlRequest::Stop { pid, folder: id }).await?;
+        if reply["ok"] != true || reply["stopping"] != pid {
+            return Err(io::Error::other(format!("daemon refused stop: {reply}")));
+        }
+        println!("stopping {pid}");
+        Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon did not acknowledge stop"))?
+}
+
 async fn request_inner(folder: &Path, request: &ControlRequest) -> io::Result<Value> {
+    exchange(connect(folder).await?, request).await
+}
+
+async fn connect(folder: &Path) -> io::Result<UnixStream> {
     let path = socket_path(folder);
-    let mut stream = UnixStream::connect(&path).await.map_err(|err| {
+    UnixStream::connect(&path).await.map_err(|err| {
         io::Error::new(
             err.kind(),
             format!(
@@ -441,7 +502,10 @@ async fn request_inner(folder: &Path, request: &ControlRequest) -> io::Result<Va
                 path.display()
             ),
         )
-    })?;
+    })
+}
+
+async fn exchange(mut stream: UnixStream, request: &ControlRequest) -> io::Result<Value> {
     let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
     line.push(b'\n');
     stream.write_all(&line).await?;

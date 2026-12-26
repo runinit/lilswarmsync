@@ -208,6 +208,15 @@ backup). To stop the daemon:
 lilswarmsync stop /path/to/folder
 ```
 
+`stop` asks the background daemon on this folder's control socket to
+shut itself down. It checks the PID and the folder's device and inode.
+A successful response means shutdown was accepted. The owner removes
+its PID record before releasing the lock. A missing or redirected socket,
+an old daemon or a mismatched PID fails closed. Use a short folder path
+so the Unix socket can bind. If control is unavailable, verify the process
+and folder through the service supervisor before stopping it. Never send
+a signal based on a stale PID file alone.
+
 To run in the foreground instead (useful for debugging):
 
 ```bash
@@ -222,7 +231,7 @@ State is stored inside the synced folder under `.lil/`:
 | `port` | Persisted RPC listen port (reused across restarts) |
 | `endpoints.json` | Last known peer addresses |
 | `daemon.lock` | Exclusive process lock |
-| `daemon.pid` | PID of the background daemon (written after acquiring the daemon lock, removed on exit or by `stop`) |
+| `daemon.pid` | PID of the background daemon (written after acquiring the daemon lock, removed by the owner on exit) |
 | `sync.log` | Daemon log file (rolling, 10 MB cap) |
 | `peers.json` | Known peers and group membership |
 | `invites.json` | Pending invite tokens |
@@ -230,7 +239,7 @@ State is stored inside the synced folder under `.lil/`:
 | `entries.bin` | Persisted entry index (survives restarts) |
 | `lamport` | Persisted Lamport clock |
 | `gc-watermark.bin` | Persisted tombstone garbage-collection watermark |
-| `control.sock` | Local control socket (ping, flush, wait, rescan, status) |
+| `control.sock` | Local control socket (ping, flush, wait, wait_checkpoint, rescan, status, stop) |
 
 ## Adding a Second Node
 

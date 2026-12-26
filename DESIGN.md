@@ -186,6 +186,14 @@ ordinary wait. There is no peer protocol change or automatic fallback.
 Upgrade every participant because older peers can answer before startup
 verification. A successful barrier grants no writer lease.
 
+For background shutdown, the CLI connects to the folder socket before
+reading the PID and sends the request on that same connection. The
+listener belongs to one daemon lifetime. Only a background lock holder
+matching the folder device, inode and process ID acknowledges shutdown.
+The daemon then wakes its shutdown loop. The client never signals a PID
+or removes a PID file. The owner checks and removes its record before
+unlocking. Foreground tasks still use their normal termination signals.
+
 ## Group Keys
 
 `key = BLAKE3.derive_key("lilswarmsync group key v1", secret)`. A joiner

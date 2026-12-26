@@ -28,7 +28,7 @@ mod watcher;
 use crate::cli::{Cli, Command};
 use crate::commands::{
     KEY_FILE, create_invite, daemonize, dump_state_cmd, join_group, peers_cmd, remove_peer_cmd,
-    status_cmd, stop_cmd,
+    status_cmd,
 };
 use crate::daemon::{RunMode, run_sync};
 use clap::Parser;
@@ -110,10 +110,7 @@ async fn run(cli: Cli) -> io::Result<()> {
         Command::Status { folder } => {
             return status_cmd(&folder);
         }
-        Command::Stop { folder } => {
-            let state_dir = folder.join(".lil");
-            return stop_cmd(&state_dir);
-        }
+        Command::Stop { folder } => return control::stop(&folder).await,
         Command::DumpState { folder, prefix } => {
             return dump_state_cmd(&folder, prefix.as_deref());
         }

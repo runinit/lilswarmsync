@@ -138,6 +138,9 @@ pub struct DaemonShared {
     pub local_origin: String,
     pub address_book: AddressBook,
     pub state_dir: PathBuf,
+    /// Only a background daemon holding the folder lock accepts stop.
+    pub stop_folder: Option<[u64; 2]>,
+    pub stop_requested: Arc<tokio::sync::Notify>,
     /// Peers that have received this daemon's state since it started.
     pub greeted_peers: Arc<std::sync::Mutex<std::collections::HashSet<NodeId>>>,
     /// Per-peer coalescing of reconcile requests (C2).
@@ -285,6 +288,9 @@ pub async fn run_sync(
     fs::create_dir_all(&state_dir)?;
 
     let _daemon = DaemonGuard::acquire(&state_dir, record_pid)?;
+    let stop_folder = record_pid
+        .then(|| crate::control::folder_id(&folder))
+        .transpose()?;
     if crate::entries::init_owner_tracking(!opts.no_preserve_owner) {
         tracing::info!("syncing file ownership (running as root)");
     }
@@ -370,6 +376,8 @@ pub async fn run_sync(
         }
     }
     let shared = DaemonShared {
+        stop_folder,
+        stop_requested: Arc::default(),
         state: Arc::clone(&state),
         group: Arc::clone(&group),
         root_reports: Arc::clone(&root_reports),
@@ -461,7 +469,7 @@ pub async fn run_sync(
     let mut rescan_interval = tokio::time::interval(Duration::from_secs(PERIODIC_RESCAN_SECS));
     rescan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     rescan_interval.tick().await;
-    let shutdown = shutdown_signal();
+    let shutdown = shutdown_signal(&shared.stop_requested);
     tokio::pin!(shutdown);
 
     loop {
@@ -703,7 +711,7 @@ async fn known_member_addr(
     })
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(stop: &tokio::sync::Notify) {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -712,6 +720,7 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = terminate.recv() => {}
+            _ = stop.notified() => {}
         }
     }
 

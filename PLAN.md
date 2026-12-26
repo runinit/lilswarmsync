@@ -202,15 +202,20 @@ and a writer checkpoint across partitions remain open.
   zero peers, timeout, recovery with v2 bytes, invalid requests and GC.
   Unit tests cover mixed replies. The application still needs to stop
   writes and verify the final sequence independently.
-- [ ] **G2 · P2 · Bind stop to a folder.** A stale PID for another live
+- [x] **G2 · P2 · Bind stop to a folder.** A stale PID for another live
   daemon stopped the wrong volume. Verify control socket or lock ownership
   and process lifetime, keep PID cleanup under the owning lock and test
   two simultaneous folders and a replacement process.
+
+  The CLI connects before reading the PID. Only a matching background
+  owner accepts shutdown on that same connection. A lifecycle test
+  verifies that crossed PID records, a redirected state directory and a
+  replaced process all fail safely. Normal stop still releases the lock
+  and removes the owner's PID record.
 - [x] **G2a · Lock lifetime.** The daemon guard test failed to reacquire
   the folder after PID cleanup during one parallel run. Keeping a duplicate
   descriptor open reproduced the failure deterministically. Explicit unlock
-  after cleanup passed that regression and the parallel suite. This leaves
-  G2's separate stale PID problem open.
+  after cleanup passed that regression and the parallel suite.
 - [ ] **G3 · P2 · Distinguish membership, routing and freshness.** Four
   nodes sharing one seed learned all IDs without a full address mesh.
   A chain timed out at one of three matches. Test single, chained and
