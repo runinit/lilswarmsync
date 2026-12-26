@@ -162,6 +162,22 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual((self.b / "payload").read_bytes(), data)
         self.assertEqual(cli("dump-state", self.b, "--prefix", "payload").stdout, expected)
 
+    def test_polling_during_bulk_sync(self):
+        # A single directory batch must span multiple refreshes. Every
+        # hash is different, so the download coordinator cannot share it.
+        self.a.mkdir()
+        for n in range(512):
+            (self.a / f"file-{n}").write_bytes(f"data-{n}".encode())
+        self.writer = self.start(self.a, "--poll", "--interval-ms", "50")
+        self.receiver = self.start(self.b, "--poll", "--interval-ms", "50")
+        result = cli("wait", self.b, "--peers", "1", "--timeout-secs", "15", check=False)
+        self.assertEqual(
+            result.returncode, 0,
+            result.stdout + self.b.with_suffix(".log").read_text()[-1800:],
+        )
+        for n in range(512):
+            self.assertEqual((self.b / f"file-{n}").read_bytes(), f"data-{n}".encode())
+
     def check_write_failure(self, size, limit, overwrite=False, delta=False):
         self.pair()
         src, dst = self.a / "payload", self.b / "payload"

@@ -1047,7 +1047,7 @@ async fn member_object(
         "peer is not a group member".to_string()
     } else {
         let state = state.read().await;
-        if !state.is_ready() {
+        if !state.can_serve_data() {
             "local state is not ready".to_string()
         } else if let Some(object) = state.object_file(content_hash) {
             return Ok(Some(object));
@@ -1369,7 +1369,7 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
-            if !state.is_ready() {
+            if !state.can_serve_data() {
                 return ResponseMessage::Error {
                     request_id,
                     message: "local state is not ready".into(),
@@ -1385,7 +1385,7 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
-            if !state.is_ready() {
+            if !state.can_serve_data() {
                 return ResponseMessage::Error {
                     request_id,
                     message: "local state is not ready".into(),
@@ -1406,7 +1406,7 @@ async fn handle_request(
                 return e;
             }
             let state = state.read().await;
-            if !state.is_ready() {
+            if !state.can_serve_data() {
                 return ResponseMessage::Error {
                     request_id,
                     message: "local state is not ready".into(),

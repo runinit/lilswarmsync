@@ -81,10 +81,13 @@ observed on disposable local nodes unless marked as inspection.
   corrupt state and missing or replaced directories have targeted tests.
   The required syncs now propagate errors on Unix. Power-cut behavior
   remains a separate server gate in I4.
-- [ ] **E6 · Preserve progress while polling.** A follow-up under E4 with
+- [x] **E6 · Preserve progress while polling.** A follow-up under E4 with
   512 different files and a 50 ms poll interval repeatedly interrupted
   object transfers on the source. Preserve verified read access during
   ordinary scans without making startup or failed state eligible.
+  All 512 distinct payloads arrived byte-for-byte on three consecutive
+  Linux runs after the fix. A unit test checks read and acknowledgement
+  eligibility through startup, refresh, scan failure and recovery.
 
 ## F — Convergence and recovery
 

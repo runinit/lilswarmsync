@@ -161,7 +161,9 @@ during a long scan but fails if the daemon's runtime stops answering.
 `flush` runs a full scan under the reconcile gate. An incomplete scan
 fails the request. Until the initial scan or any required recovery scan
 succeeds, the daemon withholds its roots, tree, objects and GC decisions.
-Control status reports `ready: false` during this time.
+Control status reports `ready: false` during this time. During routine
+refreshes, active transfers may still read the previous verified tree and
+fetch objects by hash. Root checks and GC wait for the refresh to finish.
 
 A barrier polls active peers with `GetRoot` (2 s per probe, 250 ms between
 rounds). A successful round matches one pair of verified state and live

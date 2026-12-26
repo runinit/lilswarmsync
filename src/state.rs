@@ -84,6 +84,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 enum ScanStatus {
     NeedsFull,
     Scanning,
+    Refreshing,
     Ready,
 }
 
@@ -217,6 +218,14 @@ impl FolderState {
 
     pub fn is_ready(&self) -> bool {
         self.scan_status == ScanStatus::Ready && !self.pending.index && !self.pending.watermark
+    }
+
+    /// A normal refresh leaves the last verified snapshot intact under
+    /// the read lock. Existing transfers can keep reading that snapshot.
+    /// The receiver still checks the content hash of each object. Only
+    /// is_ready() permits root acknowledgements or garbage collection.
+    pub fn can_serve_data(&self) -> bool {
+        self.is_ready() || self.scan_status == ScanStatus::Refreshing
     }
 
     pub fn require_full_scan(&mut self) {
@@ -748,7 +757,7 @@ impl FolderState {
         match job.observe_full() {
             Ok(observation) => self.finish_scan(job, observation),
             Err(err) => {
-                self.restore_scan_job(job);
+                self.abort_scan(job);
                 Err(err)
             }
         }
@@ -759,7 +768,7 @@ impl FolderState {
         match job.observe_paths(abs_paths) {
             Ok(observation) => self.finish_scan(job, observation),
             Err(err) => {
-                self.restore_scan_job(job);
+                self.abort_scan(job);
                 Err(err)
             }
         }
@@ -773,7 +782,11 @@ impl FolderState {
         // A failed or cancelled job leaves the state unverified. Only a
         // complete observation can bring it back into service.
         let needs_full = !self.is_ready();
-        self.scan_status = ScanStatus::Scanning;
+        self.scan_status = if needs_full {
+            ScanStatus::Scanning
+        } else {
+            ScanStatus::Refreshing
+        };
         ScanJob {
             needs_full,
             root: self.root.clone(),
@@ -781,8 +794,9 @@ impl FolderState {
         }
     }
 
-    pub fn restore_scan_job(&mut self, job: ScanJob) {
+    pub fn abort_scan(&mut self, job: ScanJob) {
         self.scan_cache = job.cache;
+        self.require_full_scan();
     }
 
     /// Apply an observation to the index, update the trees, and persist.
@@ -791,7 +805,10 @@ impl FolderState {
         job: ScanJob,
         observation: ScanObservation,
     ) -> io::Result<Vec<Change>> {
-        self.restore_scan_job(job);
+        self.scan_cache = job.cache;
+        let superseded = self.scan_status == ScanStatus::NeedsFull;
+        // Any error below must also invalidate the prior snapshot.
+        self.require_full_scan();
         let mut changes = Vec::new();
         match observation {
             ScanObservation::Full(live) => {
@@ -862,7 +879,7 @@ impl FolderState {
         self.pending.index |= !changes.is_empty();
         self.persist_pending()?;
         // A later deferred event can invalidate an in-flight scan.
-        if self.scan_status == ScanStatus::Scanning {
+        if !superseded {
             self.scan_status = ScanStatus::Ready;
         }
         Ok(changes)
@@ -3139,6 +3156,27 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert_ne!(state.root_hash(), saved_root);
         assert!(state.entries.contains_key("b.txt"));
+        assert!(state.is_ready());
+    }
+
+    #[test]
+    fn only_a_healthy_refresh_may_serve_the_previous_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = FolderState::load_index(tmp.path().to_owned(), "a".into()).unwrap();
+        let mut startup = state.take_scan_job();
+        assert!(!state.can_serve_data());
+        let full = startup.observe_full().unwrap();
+        state.finish_scan(startup, full).unwrap();
+        assert!(state.is_ready());
+        let refresh = state.take_scan_job();
+        assert!(state.can_serve_data());
+        assert!(!state.is_ready());
+        state.abort_scan(refresh);
+        assert!(!state.can_serve_data());
+        let mut recovery = state.take_scan_job();
+        assert!(!state.can_serve_data());
+        let full = recovery.observe_full().unwrap();
+        state.finish_scan(recovery, full).unwrap();
         assert!(state.is_ready());
     }
 

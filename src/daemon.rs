@@ -789,13 +789,19 @@ pub async fn apply_filesystem_paths(
         (job, observation)
     })
     .await;
-    let (job, observation) = observed.map_err(io::Error::other)?;
+    let (job, observation) = match observed {
+        Ok(result) => result,
+        Err(err) => {
+            state.write().await.require_full_scan();
+            return Err(io::Error::other(err));
+        }
+    };
     let (snapshot, changes_count, hint) = {
         let mut state = state.write().await;
         let observation = match observation {
             Ok(observation) => observation,
             Err(err) => {
-                state.restore_scan_job(job);
+                state.abort_scan(job);
                 return Err(err);
             }
         };
