@@ -369,10 +369,11 @@ converged until the missing path is repaired or withdrawn and roots agree.
   `<name>.conflict-<YYYYMMDD-HHMMSS>.<ext>` and that copy is synced as a new
   file. If both edits were already indexed when they met, there is no
   conflict copy: the losing version is overwritten (last writer wins).
-  Directory conflicts are an exception. If a remote deletion, file or
-  symlink replaces a directory with a newer indexed descendant, the
-  entire directory moves to a sibling conflict copy. The next scan
-  picks up that copy under its new name, subject to ignore rules.
+  A recursive delete leaves newer indexed children in place. If a file
+  or symlink replaces a directory with a newer indexed child, the whole
+  directory moves to a sibling conflict copy. The next scan picks up
+  that copy under its new name, subject to ignore rules. A rule for the
+  original path might no longer match the copy.
   Never run the same app writable on two nodes at once. A remote deletion
   never removes unindexed local edits, ignored files, or untracked files;
   an unindexed local edit survives a remote delete and is re-synced as a

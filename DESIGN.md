@@ -202,8 +202,9 @@ compares what is on disk with the local index:
   next scan syncs the copy as a new file.
 - A remote **deletion** removes only synced content. A locally edited file
   stays (the next scan records it as a newer version, so the edit beats the
-  delete). Untracked or ignored files normally stay in place.
-- If a winning delete, file or symlink replaces a directory containing
+  delete). Untracked or ignored files and newer indexed children stay
+  in place. The post-pull scan records surviving parent directories.
+- If a winning file or symlink replaces a directory containing
   any indexed live descendant newer than the incoming parent, the receiver
   first renames the **whole directory** to a sibling conflict path. The
   next scan indexes the copy subject to its new path's ignore rules.

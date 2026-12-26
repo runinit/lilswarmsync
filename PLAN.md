@@ -129,11 +129,14 @@ Swarm, root-to-root ownership and power cuts.
   newer data or a conflict copy, test both pull orders and include
   directory-to-file and symlink replacements.
 
-  The incoming parent takes the original path. A newer live descendant
-  saves the entire directory as a conflict copy before pruning. Inherited
-  deletions use the parent's version until explicit child records arrive.
-  A loopback RPC test covers all six combinations and checks the saved
-  bytes, parent kind and persisted v4 deletion after rescanning both nodes.
+  A delete leaves newer children and ignored files in place. A file or
+  symlink replacement saves the whole directory as a conflict copy if
+  it holds a newer live descendant. Inherited deletions use the parent's
+  version until explicit child records arrive. The loopback test checks
+  both pull orders for each parent change, the surviving bytes and the
+  persisted v6 edit or v4 deletion at the original path. A separate test
+  caught an early implementation moving an ignored log on deletion and
+  now verifies that the log stays at its original path.
 - [x] **F2 · P1 · Prevent stale snapshot resurrection.** Restoring an
   acknowledged peer's pre-delete state after GC brought a v1 file back.
   Document clean reseeding and quarantine stale restores. Design path-level

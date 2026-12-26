@@ -551,7 +551,7 @@ impl FolderState {
 
         let mut extra_changes = Vec::new();
         if remote.kind != EntryKind::Dir {
-            self.tombstone_child_descendants(&path, Some(&remote.version), &mut extra_changes);
+            self.tombstone_child_descendants(&path, Some(&remote), &mut extra_changes);
         }
 
         changed_paths.push(path.clone());
@@ -738,7 +738,9 @@ impl FolderState {
             Err(err) => return Err(err),
         };
         if metadata.is_dir() {
-            self.clear_directory(remote, &abs)?;
+            // Preserve newer indexed children in place. The post-pull
+            // scan publishes any surviving parent directories.
+            self.prune_indexed_tree(relative, &abs, &remote.version)?;
         } else if self.disk_matches_index(relative, &abs, &metadata)? {
             fs::remove_file(&abs)?;
         } else {
@@ -757,7 +759,7 @@ impl FolderState {
         {
             return move_aside_as_conflict(abs).map(|_| ());
         }
-        if !self.prune_indexed_tree(&remote.path, abs)? && remote.kind != EntryKind::Tombstone {
+        if !self.prune_indexed_tree(&remote.path, abs, &remote.version)? {
             move_aside_as_conflict(abs)?;
         }
         Ok(())
@@ -765,16 +767,23 @@ impl FolderState {
 
     /// Delete the synced contents of directory `abs`, bottom-up, and the
     /// directory itself once empty. Returns whether the directory is gone.
-    fn prune_indexed_tree(&self, relative: &str, abs: &Path) -> io::Result<bool> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::symlink_metadata(abs)?.permissions().mode();
-            if mode & 0o700 != 0o700 {
-                set_mode(abs, Some(mode | 0o700))?;
-            }
+    fn prune_indexed_tree(&self, relative: &str, abs: &Path, cutoff: &Version) -> io::Result<bool> {
+        let newer = |path: &str| {
+            self.entries
+                .get(path)
+                .is_some_and(|entry| entry.kind != EntryKind::Tombstone && &entry.version > cutoff)
+        };
+        let original =
+            crate::scan::mode(&fs::symlink_metadata(abs)?).filter(|mode| mode & 0o700 != 0o700);
+        if let Some(mode) = original {
+            set_mode(abs, Some(mode | 0o700))?;
         }
-        let mut empty = true;
+        // Unindexed directories (including ignored parents of exceptions)
+        // and locally replaced files are local data even when empty.
+        let mut empty = self
+            .entries
+            .get(relative)
+            .is_some_and(|entry| entry.kind == EntryKind::Dir && &entry.version <= cutoff);
         for child in fs::read_dir(abs)? {
             let child = child?;
             let child_abs = child.path();
@@ -785,9 +794,11 @@ impl FolderState {
             let child_relative = format!("{relative}/{name}");
             let metadata = fs::symlink_metadata(&child_abs)?;
             if metadata.is_dir() {
-                if !self.prune_indexed_tree(&child_relative, &child_abs)? {
+                if !self.prune_indexed_tree(&child_relative, &child_abs, cutoff)? {
                     empty = false;
                 }
+            } else if newer(&child_relative) {
+                empty = false;
             } else if self.disk_matches_index(&child_relative, &child_abs, &metadata)? {
                 fs::remove_file(&child_abs)?;
             } else {
@@ -797,6 +808,8 @@ impl FolderState {
         }
         if empty {
             fs::remove_dir(abs)?;
+        } else if original.is_some() {
+            set_mode(abs, original)?;
         }
         Ok(empty)
     }
@@ -993,12 +1006,20 @@ impl FolderState {
     fn tombstone_child_descendants(
         &mut self,
         relative: &str,
-        parent: Option<&Version>,
+        remote: Option<&Entry>,
         changes: &mut Vec<Change>,
     ) {
-        let children: Vec<_> = self.live_descendants(relative).cloned().collect();
+        let children: Vec<_> = self
+            .live_descendants(relative)
+            .filter(|child| {
+                !remote.is_some_and(|parent| {
+                    parent.kind == EntryKind::Tombstone && child.version > parent.version
+                })
+            })
+            .cloned()
+            .collect();
         for old in children {
-            self.record_deletion(old, parent, changes);
+            self.record_deletion(old, remote.map(|e| &e.version), changes);
         }
     }
 
@@ -3091,6 +3112,7 @@ mod tests {
         fs::write(tmp.path().join("dir/synced.txt"), "synced").unwrap();
         fs::write(tmp.path().join("dir/sub/synced.txt"), "synced").unwrap();
         fs::write(tmp.path().join("dir/sub/build.log"), "ignored").unwrap();
+        fs::create_dir(tmp.path().join("dir/sub/empty.log")).unwrap();
         let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
         fs::write(tmp.path().join("dir/unscanned.txt"), "new").unwrap();
 
@@ -3100,6 +3122,7 @@ mod tests {
 
         assert!(!tmp.path().join("dir/synced.txt").exists());
         assert!(!tmp.path().join("dir/sub/synced.txt").exists());
+        assert!(tmp.path().join("dir/sub/empty.log").is_dir());
         assert_eq!(
             fs::read(tmp.path().join("dir/sub/build.log")).unwrap(),
             b"ignored"

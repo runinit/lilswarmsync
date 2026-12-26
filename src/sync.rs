@@ -1242,12 +1242,17 @@ mod tests {
                     .map(|e| e.unwrap().file_name().into_string().unwrap())
                     .filter(|name| name.starts_with("dir.conflict-"))
                     .collect();
-                assert_eq!(
-                    copies.len(),
-                    1,
-                    "{replacement:?}, editor first {editor_first}"
-                );
-                let saved = format!("{}/child", copies[0]);
+                let saved = if replacement == EntryKind::Tombstone {
+                    assert!(copies.is_empty());
+                    "dir/child".to_owned()
+                } else {
+                    assert_eq!(
+                        copies.len(),
+                        1,
+                        "{replacement:?}, editor first {editor_first}"
+                    );
+                    format!("{}/child", copies[0])
+                };
                 assert_eq!(b.read(&saved), "survivor");
                 b.rescan().await;
                 a.pull(&from_b, &b).await;
@@ -1260,10 +1265,15 @@ mod tests {
                             fs::read_link(node.root.join("dir")).unwrap(),
                             PathBuf::from("target")
                         ),
-                        _ => assert!(!node.root.join("dir").exists()),
+                        _ => assert!(node.root.join("dir").is_dir()),
                     }
                     let index = crate::state::load_stored_entries(&node.root).unwrap();
-                    assert_eq!(index["dir/child"], deleted);
+                    if replacement == EntryKind::Tombstone {
+                        assert_eq!(index["dir/child"].version.lamport, 6);
+                        assert_eq!(index["dir/child"].version.origin, b.id.to_string());
+                    } else {
+                        assert_eq!(index["dir/child"], deleted);
+                    }
                     assert_eq!(index[&saved].kind, EntryKind::File);
                 }
                 assert_eq!(
