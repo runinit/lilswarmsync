@@ -1473,6 +1473,61 @@ mod tests {
         assert!(!err.to_string().contains("not a group member"), "{err}");
     }
 
+    /// Isolate index lookup from transfers, filesystem writes and tree updates.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "release-mode latency measurement"]
+    async fn profile_descendant_lookup() {
+        use std::time::{Duration, Instant};
+        fn cpu() -> Duration {
+            let mut t = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: t is writable and lives through the call.
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) },
+                0
+            );
+            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        }
+        let a = TestNode::start(&[]).await;
+        let b = TestNode::start(&[]).await;
+        a.trust(&b).await;
+        let rpc = b.client_for(&a).await;
+        let paths: Vec<_> = (0..100_000).map(|n| format!("f{n:06}")).collect();
+        a.state
+            .write()
+            .await
+            .seed_test_index(paths.iter().map(|p| test_entry(p, 1)));
+        let expected = rpc.get_root(a.id).await.unwrap();
+        for _ in 0..5 {
+            let guard = a.state.write().await;
+            let rpc = rpc.clone();
+            let id = a.id;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let reader = tokio::spawn(async move {
+                let start = Instant::now();
+                tx.send(()).unwrap();
+                assert_eq!(rpc.get_root(id).await.unwrap(), expected);
+                start.elapsed()
+            });
+            rx.await.unwrap();
+            let start = Instant::now();
+            let before = cpu();
+            for path in &paths {
+                assert_eq!(guard.live_descendants(path).count(), 0);
+            }
+            let elapsed = cpu() - before;
+            drop(guard);
+            let held = start.elapsed();
+            eprintln!(
+                "100k flat lookups cpu={elapsed:?} locked_work={held:?} GetRoot={:?}",
+                reader.await.unwrap()
+            );
+        }
+    }
+
     fn test_entry(path: &str, lamport: u64) -> crate::state::Entry {
         crate::state::Entry {
             path: path.to_string(),

@@ -192,7 +192,7 @@ and a writer checkpoint across partitions remain open.
 
 ## G — Handoff and operations
 
-**Local implementation complete, 2026-12-26. Next is H1.** The locked
+**Local implementation complete, 2026-12-26.** The locked
 debug build passed 156 unit tests, two daemon lifecycle tests, nine
 Linux integrity tests, five handoff and routing tests and all 11 smoke
 checks. Formatting, all-target Clippy with warnings denied and the
@@ -246,10 +246,18 @@ unverified. A loopback port change exercises endpoint replacement only.
 
 ## H — Algorithm and load work from source inspection
 
-- [ ] **H1 · High.** Replace the per-received-file full descendant search
-  with a bounded sorted prefix range. A flat 100k import implies about
-  five billion key visits. Check adjacent prefixes and tombstones, then
-  measure CPU, lock time and GetRoot latency.
+- [x] **H1 · High.** F1 had already replaced the full descendant walk
+  with a sorted seek and prefix check. The explicit half-open range from
+  `path/` through (excluding) `path0` handles adjacent names, nested
+  Unicode paths and existing tombstones. The original five billion visits
+  were a source estimate for a growing flat 100k import.
+
+  Run `cargo test --locked --release --bin lilswarmsync profile_descendant_lookup -- --ignored --nocapture`.
+  Five Linux release samples on a Ryzen 9 8945HS with a prebuilt 100k
+  flat index took 18.05–18.60 ms thread CPU, 18.09–18.65 ms of work under
+  a single write lock and 18.31–18.94 ms for a competing loopback GetRoot.
+  This isolates 100k empty descendant lookups. Transfers, installs, tree
+  updates and persistence are outside this measurement.
 - [ ] **H2 · High (D1).** Each 512-entry page materializes the entire
   directory, the client buffers all pages and GetNode still hits 16 MiB.
   Page bounded ranges against a stable node hash, including tree metadata.

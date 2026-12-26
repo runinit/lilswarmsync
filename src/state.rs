@@ -1002,11 +1002,19 @@ impl FolderState {
         }
     }
 
-    fn live_descendants(&self, relative: &str) -> impl Iterator<Item = &Entry> {
-        let prefix = format!("{relative}/");
+    #[cfg(test)]
+    pub(crate) fn seed_test_index(&mut self, entries: impl Iterator<Item = Entry>) {
+        self.entries = entries.map(|e| (e.path.clone(), e)).collect();
+        self.rebuild_objects();
+        self.tree = derive_tree(&self.entries);
+        self.live_tree = derive_live_tree(&self.entries);
+    }
+
+    pub(crate) fn live_descendants(&self, relative: &str) -> impl Iterator<Item = &Entry> {
+        // In UTF-8 byte order '0' immediately follows '/'. These bounds
+        // exclude the parent and adjacent names even in a large flat index.
         self.entries
-            .range(prefix.clone()..)
-            .take_while(move |(path, _)| path.starts_with(&prefix))
+            .range(format!("{relative}/")..format!("{relative}0"))
             .map(|(_, e)| e)
             .filter(|e| e.kind != EntryKind::Tombstone)
     }
@@ -2991,6 +2999,40 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn descendants_exclude_neighbors_and_existing_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = FolderState::new(dir.path().to_owned(), "here".into()).unwrap();
+        let names = ["a", "a.", "a/1", "a/gone", "a/é/🥝", "a0", "a0/1", "ab/1"];
+        state.seed_test_index(names.into_iter().map(|path| {
+            remote_entry(
+                path,
+                if path == "a/gone" {
+                    EntryKind::Tombstone
+                } else {
+                    EntryKind::File
+                },
+                1,
+            )
+        }));
+        let under = |path| {
+            state
+                .live_descendants(path)
+                .map(|e| e.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(under("a"), ["a/1", "a/é/🥝"]);
+        assert_eq!(under("a/é"), ["a/é/🥝"]);
+        assert!(under("a/1").is_empty());
+        let mut changes = vec![];
+        state.tombstone_child_descendants("a", None, &mut changes);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(state.entry("a/gone").unwrap().version.lamport, 1);
+        for untouched in ["a", "a.", "a0", "a0/1", "ab/1"] {
+            assert_eq!(state.entry(untouched).unwrap().kind, EntryKind::File);
+        }
     }
 
     fn remote_entry(path: &str, kind: EntryKind, lamport: u64) -> Entry {
