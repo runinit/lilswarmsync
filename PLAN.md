@@ -18,9 +18,34 @@ Matching roots alone can hide damage.
 
 ## E — Data integrity and readiness
 
-Start here. Each item gets a focused regression and a small commit.
-An unchecked item still needs work. The failure examples in E–G were
-observed on disposable local nodes unless marked as inspection.
+**Local implementation complete, 2026-12-26. Next is F1.** An unchecked
+item still needs work. The failure examples in E–G were observed on
+disposable local nodes unless marked as inspection.
+
+The locked debug build passed 140 unit tests, one lifecycle test,
+eight two-node integrity regressions and 11 smoke checks. Formatting,
+all-target Clippy with warnings denied and the branch whitespace check
+passed. Cargo audit still reported zero vulnerabilities and five warnings.
+The Linux normal dependency tree contains bincode 1.3.3 (unmaintained),
+Tokio 1.52.3 (unsoundness notice) and pin-project-lite 0.2.17 (yanked).
+The other notices covered anyhow and rustix outside that tree.
+
+To repeat locally on Linux, use a short path for the control sockets.
+The smoke script uses ports 17441 and 17442. The integrity suite uses
+temporary volumes, OS-assigned ports and limits on its own children.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+python3 scripts/test-integrity.py
+bash scripts/smoke-two-nodes.sh
+cargo audit
+```
+
+These results exclude hosted CI, container builds, full-scale benchmarks,
+Swarm, root-to-root ownership and power cuts.
 
 - [x] **E1 · P0 · Reject incomplete full transfers.** A 70,000-byte write
   under a 65,536-byte receiver limit returned success. The normal watcher
@@ -88,6 +113,13 @@ observed on disposable local nodes unless marked as inspection.
   All 512 distinct payloads arrived byte-for-byte on three consecutive
   Linux runs after the fix. A unit test checks read and acknowledgement
   eligibility through startup, refresh, scan failure and recovery.
+- [x] **E7 · Catch up after a busy peer.** A restarted replica missed
+  an edit when the writer was scanning during the first probe. With
+  periodic announcements held back, wait timed out even after the
+  writer recovered. Wait now uses a differing authenticated root to
+  schedule reconciliation through the usual per-peer queue. The
+  two-node regression confirms the receiver gets the missing bytes
+  before the next heartbeat. This does not satisfy G1 across partitions.
 
 ## F — Convergence and recovery
 

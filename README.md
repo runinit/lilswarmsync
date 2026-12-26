@@ -85,7 +85,8 @@ scan, the daemon can answer ping while its roots are unavailable.
 `rescan` and `flush` exit nonzero on a scan error. Repair the reported
 path and run `rescan` to verify the full folder again.
 
-`flush` and `wait` poll peers directly with `GetRoot`. All counted peers
+`flush` and `wait` poll peers directly with `GetRoot`. When a peer
+reports a different root, `wait` can trigger a local sync. All counted peers
 must match the same local state and live roots in a single round. The
 commands return both roots on success and exit nonzero on timeout.
 Upgrade all peers before relying on these checks. Older peers can

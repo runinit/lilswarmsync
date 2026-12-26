@@ -1,5 +1,6 @@
 """Linux fault tests. Run with python3 scripts/test-integrity.py after cargo build."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,47 @@ class IntegrityTests(unittest.TestCase):
         cli("rescan", self.b)
         cli("wait", self.b, "--peers", "1", "--timeout-secs", "10")
         self.assertEqual((self.a / "file").read_bytes(), b"offline change")
+
+    def test_wait_catches_up_after_peer_was_busy_at_startup(self):
+        # Keep periodic heartbeats outside this test. B misses A's edit
+        # and cannot fetch its root until A's routine refresh finishes.
+        options = ["--poll", "--interval-ms", "300000", "--announce-interval-secs", "300"]
+        self.pair(*options)
+        (self.a / "first").write_bytes(b"already synced")
+        self.flush()
+        cli("wait", self.b, "--peers", "1", "--timeout-secs", "10")
+        self.assertEqual((self.b / "first").read_bytes(), b"already synced")
+        stop(self.receiver)
+        (self.a / "payload").write_bytes(b"missed edit")
+        cli("rescan", self.a)
+        ignore = self.a / ".nolil"
+        os.mkfifo(ignore)
+        refresh = subprocess.Popen([BINARY, "rescan", self.a], env=ENV, stdout=subprocess.DEVNULL)
+        self.addCleanup(stop, refresh)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                pipe = os.open(ignore, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        with os.fdopen(pipe, "wb"):
+            self.receiver = self.start(self.b, *options)
+            log = self.b.with_suffix(".log")
+            deadline = time.monotonic() + 5
+            while "local state is not ready" not in log.read_text():
+                if time.monotonic() >= deadline:
+                    self.fail(log.read_text())
+                time.sleep(0.02)
+            blocked = cli("wait", self.b, "--peers", "1", "--timeout-secs", "1", check=False)
+            self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+            ignore.unlink()
+        self.assertEqual(refresh.wait(timeout=5), 0)
+        result = cli("wait", self.b, "--peers", "1", "--timeout-secs", "5", check=False)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.b / "payload").read_bytes(), b"missed edit")
 
     def test_failed_receiver_index_retries_without_another_edit(self):
         options = ["--poll", "--interval-ms", "300000"]

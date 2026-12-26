@@ -21,6 +21,7 @@
 //!   the rescan. Use before starting a task, to know the local copy has
 //!   caught up.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -174,12 +175,12 @@ async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInf
             if let Err(err) = rescan(shared).await {
                 return scan_error(err);
             }
-            barrier(shared, min_peers, timeout_ms, started).await
+            barrier(shared, min_peers, timeout_ms, started, false).await
         }
         ControlRequest::Wait {
             min_peers,
             timeout_ms,
-        } => barrier(shared, min_peers, timeout_ms, Instant::now()).await,
+        } => barrier(shared, min_peers, timeout_ms, Instant::now(), true).await,
     }
 }
 
@@ -207,9 +208,11 @@ async fn barrier(
     min_peers: Option<usize>,
     timeout_ms: u64,
     started: Instant,
+    catch_up: bool,
 ) -> Value {
     let deadline = started + Duration::from_millis(timeout_ms.min(MAX_TIMEOUT_MS));
     let mut announced = None;
+    let mut requested = catch_up.then(HashMap::new);
     loop {
         let snapshot = StateSnapshot::from_state(&*shared.state.read().await);
         if !snapshot.ready {
@@ -241,7 +244,7 @@ async fn barrier(
         let needed = min_peers.unwrap_or(peers.len());
         let enough_members = needed <= peers.len() && (needed > 0 || min_peers.is_some());
         let (matched, lagging) = if enough_members && needed > 0 {
-            probe(shared, &peers, current).await
+            probe(shared, &peers, current, requested.as_mut()).await
         } else {
             (Vec::new(), Vec::new())
         };
@@ -288,26 +291,34 @@ async fn probe(
     shared: &DaemonShared,
     peers: &[NodeId],
     current: ([u8; 32], [u8; 32]),
+    mut requested: Option<&mut HashMap<NodeId, [u8; 32]>>,
 ) -> (Vec<String>, Vec<String>) {
     let mut set = JoinSet::new();
     for &peer in peers {
         let rpc = shared.publisher.clone();
         set.spawn(async move {
             let roots = tokio::time::timeout(PEER_PROBE_TIMEOUT, rpc.get_root(peer)).await;
-            let in_sync = matches!(
-                roots,
-                Ok(Ok((state, live, _))) if (state, live) == current
-            );
-            (peer, in_sync)
+            (peer, roots.ok().and_then(Result::ok))
         });
     }
     let (mut matched, mut lagging) = (Vec::new(), Vec::new());
-    while let Some(Ok((peer, in_sync))) = set.join_next().await {
-        if in_sync {
-            matched.push(peer.to_string());
-        } else {
-            lagging.push(peer.to_string());
+    while let Some(result) = set.join_next().await {
+        let Ok((peer, report)) = result else { continue };
+        if let Some((state, live, lamport)) = report {
+            if (state, live) == current {
+                matched.push(peer.to_string());
+                continue;
+            }
+            // A startup probe may have failed during a peer's refresh.
+            // Wait already has a fresh authenticated root. Use it to
+            // catch up once per peer version, without waiting for gossip.
+            if let Some(requested) = requested.as_mut()
+                && requested.insert(peer, state) != Some(state)
+            {
+                crate::daemon::reconcile_reported_root(shared, peer, state, live, lamport);
+            }
         }
+        lagging.push(peer.to_string());
     }
     matched.sort();
     lagging.sort();

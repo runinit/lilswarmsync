@@ -169,8 +169,11 @@ A barrier polls active peers with `GetRoot` (2 s per probe, 250 ms between
 rounds). A successful round matches one pair of verified state and live
 roots, rechecked locally after probing. A barrier with `min_peers: 0`
 requires only local readiness. The default requires every active peer
-and at least one. `wait` skips the forced rescan. Independent barriers can
-still confirm different states on disconnected groups.
+and at least one. `wait` skips the forced rescan. A differing peer root
+can trigger reconciliation through the same queue used by announcements.
+This lets a restarted peer catch up after a failed startup probe. Only
+a fresh matching response counts toward success. Independent barriers
+can still confirm different states on disconnected groups.
 
 ## Group Keys
 

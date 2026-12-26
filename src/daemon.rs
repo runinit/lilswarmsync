@@ -1362,6 +1362,27 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
     spawn_probe_runner(rpc_client, shared, peer);
 }
 
+/// Reuse a successful GetRoot from a local wait. Go through the same
+/// per-peer queue and reconcile gate as an ordinary announcement.
+pub(crate) fn reconcile_reported_root(
+    shared: &DaemonShared,
+    peer: NodeId,
+    state_root: [u8; 32],
+    live_root: [u8; 32],
+    lamport: u64,
+) {
+    let request = ProbeRequest {
+        state_root,
+        live_root,
+        lamport,
+        hint: None,
+        use_advertised_root: true,
+    };
+    if shared.probe_coalescer.offer(peer, request) {
+        spawn_probe_runner(shared.publisher.clone(), shared.clone(), peer);
+    }
+}
+
 /// Run `peer`'s queued reconciles until none are left.
 fn spawn_probe_runner(rpc_client: RpcClient, shared: DaemonShared, peer: NodeId) {
     tokio::spawn(async move {
