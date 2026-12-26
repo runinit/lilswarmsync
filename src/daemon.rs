@@ -757,14 +757,7 @@ async fn shutdown_signal() {
 async fn handle_filesystem_event(shared: &DaemonShared, paths: Vec<PathBuf>) {
     match Arc::clone(&shared.reconcile_gate).try_lock_owned() {
         Ok(_gate) => {
-            apply_filesystem_paths(
-                Arc::clone(&shared.state),
-                &shared.publisher,
-                Arc::clone(&shared.group),
-                &shared.local_origin,
-                paths,
-            )
-            .await;
+            background_scan(shared, paths).await;
         }
         Err(_) => {
             shared.sync_activity.defer_rescan();
@@ -776,18 +769,17 @@ async fn handle_filesystem_event(shared: &DaemonShared, paths: Vec<PathBuf>) {
                     shared.sync_activity.drain_started();
                     if shared.sync_activity.take_pending_rescan() {
                         tracing::debug!("running deferred filesystem rescan");
-                        apply_filesystem_paths(
-                            Arc::clone(&shared.state),
-                            &shared.publisher,
-                            Arc::clone(&shared.group),
-                            &shared.local_origin,
-                            Vec::new(),
-                        )
-                        .await;
+                        background_scan(&shared, Vec::new()).await;
                     }
                 });
             }
         }
+    }
+}
+
+async fn background_scan(shared: &DaemonShared, paths: Vec<PathBuf>) {
+    if let Err(err) = apply_filesystem_paths(shared, paths).await {
+        tracing::warn!("scan failed: {err}");
     }
 }
 
@@ -796,12 +788,10 @@ async fn handle_filesystem_event(shared: &DaemonShared, paths: Vec<PathBuf>) {
 /// while large files hash), which is only safe while no remote entries are
 /// being applied.
 pub async fn apply_filesystem_paths(
-    state: Arc<RwLock<FolderState>>,
-    rpc_client: &RpcClient,
-    group: Arc<RwLock<GroupState>>,
-    local_origin: &str,
+    shared: &DaemonShared,
     paths: Vec<PathBuf>,
-) {
+) -> io::Result<StateSnapshot> {
+    let state = &shared.state;
     let scan_start = Instant::now();
     let path_count = paths.len();
     let scan_cause = if paths.is_empty() {
@@ -823,37 +813,28 @@ pub async fn apply_filesystem_paths(
         (job, observation)
     })
     .await;
-    let update = match observed {
-        Err(err) => {
-            // The scan cache went down with the task; it is only an
-            // optimization and rebuilds on the next scans.
-            tracing::warn!("scan task failed: {err}");
-            None
-        }
-        Ok((job, Err(err))) => {
-            state.write().await.restore_scan_job(job);
-            tracing::warn!("scan failed: {err}");
-            None
-        }
-        Ok((job, Ok(observation))) => {
-            let mut state = state.write().await;
-            let before_state = state.root_hash();
-            let before_live = state.live_root_hash();
-            let changes = state.finish_scan(job, observation);
-            if changes.is_empty() {
-                None
-            } else {
-                print_changes(before_state, before_live, &state, &changes);
-                let snapshot = StateSnapshot::from_state(&state);
-                let hint = build_tree_hint(&state, &changes, &snapshot, local_origin);
-                Some((changes, snapshot, hint))
+    let (job, observation) = observed.map_err(io::Error::other)?;
+    let (snapshot, changes_count, hint) = {
+        let mut state = state.write().await;
+        let observation = match observation {
+            Ok(observation) => observation,
+            Err(err) => {
+                state.restore_scan_job(job);
+                return Err(err);
             }
-        }
+        };
+        let before_state = state.root_hash();
+        let before_live = state.live_root_hash();
+        let changes = state.finish_scan(job, observation)?;
+        let snapshot = StateSnapshot::from_state(&state);
+        let hint = if changes.is_empty() {
+            None
+        } else {
+            print_changes(before_state, before_live, &state, &changes);
+            build_tree_hint(&state, &changes, &snapshot, &shared.local_origin)
+        };
+        (snapshot, changes.len(), hint)
     };
-    let changes_count = update
-        .as_ref()
-        .map(|(changes, _, _)| changes.len())
-        .unwrap_or(0);
     tracing::debug!(
         "filesystem scan cause={} paths={} changes={} elapsed_ms={}",
         scan_cause,
@@ -861,10 +842,18 @@ pub async fn apply_filesystem_paths(
         changes_count,
         scan_start.elapsed().as_millis()
     );
-    if let Some((changes, snapshot, hint)) = update {
-        tracing::info!("filesystem changed paths={}", changes.len());
-        publish_filesystem_changed(rpc_client, group, &snapshot, local_origin, hint).await;
+    if changes_count > 0 {
+        tracing::info!("filesystem changed paths={changes_count}");
+        publish_filesystem_changed(
+            &shared.publisher,
+            Arc::clone(&shared.group),
+            &snapshot,
+            &shared.local_origin,
+            hint,
+        )
+        .await;
     }
+    Ok(snapshot)
 }
 
 pub(crate) async fn publish_sync_state(
@@ -1471,14 +1460,7 @@ async fn run_probe(
 
         if shared.sync_activity.take_pending_rescan() {
             tracing::debug!("running deferred filesystem rescan after remote sync");
-            apply_filesystem_paths(
-                Arc::clone(&shared.state),
-                &shared.publisher,
-                Arc::clone(&shared.group),
-                &shared.local_origin,
-                Vec::new(),
-            )
-            .await;
+            background_scan(shared, Vec::new()).await;
         }
         // Events deferred after this point are drained by the task that
         // `handle_filesystem_event` spawned, once this task drops the gate.

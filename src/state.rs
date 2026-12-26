@@ -107,15 +107,12 @@ pub(crate) struct ScanJob {
 
 /// What a `ScanJob` saw on disk; applied to the index by `finish_scan`.
 pub(crate) enum ScanObservation {
-    Full {
-        ignore_patterns: Vec<crate::ignore::IgnorePattern>,
-        live: crate::scan::ScanResult,
-    },
+    Full(crate::scan::ScanResult),
     Paths(Vec<(String, PathObservation)>),
 }
 
 pub(crate) enum PathObservation {
-    /// Ignored, unsupported, or still changing: leave the index alone.
+    /// Ignored or unsupported: leave the index alone.
     Skip,
     Missing,
     Entry(Entry),
@@ -715,7 +712,7 @@ impl FolderState {
     pub fn rescan(&mut self) -> io::Result<Vec<Change>> {
         let mut job = self.take_scan_job();
         match job.observe_full() {
-            Ok(observation) => Ok(self.finish_scan(job, observation)),
+            Ok(observation) => self.finish_scan(job, observation),
             Err(err) => {
                 self.restore_scan_job(job);
                 Err(err)
@@ -726,7 +723,7 @@ impl FolderState {
     pub fn apply_paths(&mut self, abs_paths: Vec<PathBuf>) -> io::Result<Vec<Change>> {
         let mut job = self.take_scan_job();
         match job.observe_paths(abs_paths) {
-            Ok(observation) => Ok(self.finish_scan(job, observation)),
+            Ok(observation) => self.finish_scan(job, observation),
             Err(err) => {
                 self.restore_scan_job(job);
                 Err(err)
@@ -750,22 +747,28 @@ impl FolderState {
     }
 
     /// Apply an observation to the index, update the trees, and persist.
-    pub fn finish_scan(&mut self, job: ScanJob, observation: ScanObservation) -> Vec<Change> {
+    pub fn finish_scan(
+        &mut self,
+        job: ScanJob,
+        observation: ScanObservation,
+    ) -> io::Result<Vec<Change>> {
         self.restore_scan_job(job);
         let mut changes = Vec::new();
         match observation {
-            ScanObservation::Full {
-                ignore_patterns,
-                live,
-            } => {
-                let mut seen = live.unstable;
+            ScanObservation::Full(live) => {
+                // A vanished directory could hide an entire subtree. Never
+                // turn missing observations into deletions or confirm them.
+                if let Some(path) = live.unstable.first() {
+                    return Err(unstable_path(path));
+                }
+                let mut seen = BTreeSet::new();
                 for (path, live_entry) in live.entries {
                     seen.insert(path.clone());
                     self.update_entry(&path, live_entry, &mut changes);
                 }
                 let old_paths: Vec<String> = self.entries.keys().cloned().collect();
                 for path in old_paths {
-                    if seen.contains(&path) || should_ignore(&path, &ignore_patterns) {
+                    if seen.contains(&path) || should_ignore(&path, &live.ignore_patterns) {
                         continue;
                     }
                     let Some(old) = self.entries.get(&path).cloned() else {
@@ -821,7 +824,7 @@ impl FolderState {
             self.save_lamport();
             self.save_entries();
         }
-        changes
+        Ok(changes)
     }
 
     fn update_entry(&mut self, path: &str, live: Entry, changes: &mut Vec<Change>) {
@@ -1000,18 +1003,21 @@ impl FolderState {
     }
 }
 
+fn unstable_path(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("unstable path during scan: {path}"),
+    )
+}
+
 impl ScanJob {
     pub fn observe_full(&mut self) -> io::Result<ScanObservation> {
-        let ignore_patterns = load_ignore_patterns(&self.root)?;
         let live = scan_folder(&self.root, &mut self.cache)?;
         let mut seen = live.unstable.clone();
         seen.extend(live.entries.keys().cloned());
         self.cache.retain_paths(&seen);
         self.cache.save(&self.root.join(STATE_DIR));
-        Ok(ScanObservation::Full {
-            ignore_patterns,
-            live,
-        })
+        Ok(ScanObservation::Full(live))
     }
 
     pub fn observe_paths(&mut self, abs_paths: Vec<PathBuf>) -> io::Result<ScanObservation> {
@@ -1092,8 +1098,7 @@ impl ScanJob {
                 let Some(observed) =
                     crate::scan::observe_file_cached(abs_path, relative, metadata, true, cache)?
                 else {
-                    tracing::debug!("file still changing; skipping {relative}");
-                    return Ok(PathObservation::Skip);
+                    return Err(unstable_path(relative));
                 };
                 Ok(PathObservation::Entry(Entry {
                     path: relative.to_string(),
@@ -1131,6 +1136,9 @@ impl ScanJob {
                 };
                 scan_dir(&root, abs_path, ignore_patterns, &mut walk)?;
                 crate::scan::warn_skipped_non_utf8(walk.skipped_non_utf8);
+                if let Some(path) = unstable.first() {
+                    return Err(unstable_path(path));
+                }
                 Ok(PathObservation::Dir { entry, children })
             })());
         }
@@ -2913,6 +2921,27 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_full_scan_does_not_delete_unobserved_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/child"), "keep").unwrap();
+        let mut state = FolderState::new(root.to_owned(), "node-a".to_string()).unwrap();
+        let original = state.entries.clone();
+        let job = state.take_scan_job();
+        let partial = ScanObservation::Full(crate::scan::ScanResult {
+            ignore_patterns: Vec::new(),
+            entries: BTreeMap::new(),
+            unstable: BTreeSet::from(["dir".to_string()]),
+        });
+        let err = state.finish_scan(job, partial).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(state.entries, original);
+        assert_eq!(load_stored_entries(root).unwrap(), original);
+        assert!(state.rescan().unwrap().is_empty());
+    }
+
+    #[test]
     fn scan_with_detached_job_matches_inline_scan() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = FolderState::new(tmp.path().to_path_buf(), "node-a".to_string()).unwrap();
@@ -2920,7 +2949,7 @@ mod tests {
 
         let mut job = state.take_scan_job();
         let observation = job.observe_full().unwrap();
-        let changes = state.finish_scan(job, observation);
+        let changes = state.finish_scan(job, observation).unwrap();
         assert_eq!(changes.len(), 1);
         // Persisted immediately, so a crash cannot re-issue the version.
         assert_eq!(

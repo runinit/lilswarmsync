@@ -31,7 +31,10 @@ pub(crate) fn load_ignore_patterns(root: &Path) -> io::Result<Vec<IgnorePattern>
     match fs::read_to_string(root.join(IGNORE_FILE_NAME)) {
         Ok(contents) => Ok(parse_ignore_patterns(&contents)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(err),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("cannot read {IGNORE_FILE_NAME}: {err}"),
+        )),
     }
 }
 

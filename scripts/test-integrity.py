@@ -74,6 +74,27 @@ class IntegrityTests(unittest.TestCase):
     def flush(self):
         cli("flush", self.a, "--peers", "1", "--timeout-secs", "10")
 
+    def test_scan_error_cannot_acknowledge_an_old_root(self):
+        self.pair("--poll", "--interval-ms", "300000")
+        src, dst = self.a / "file", self.b / "file"
+        src.write_bytes(b"baseline")
+        self.flush()
+        self.assertEqual(dst.read_bytes(), b"baseline")
+        ignore = self.a / ".nolil"
+        ignore.write_bytes(b"\xff")
+        src.write_bytes(b"changed")
+        for args in [("rescan", self.a), ("flush", self.a, "--peers", "1", "--timeout-secs", "3")]:
+            with self.subTest(command=args[0]):
+                result = cli(*args, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                error = json.loads(result.stdout)
+                self.assertFalse(error["ok"])
+                self.assertIn(".nolil", error["error"])
+                self.assertEqual(dst.read_bytes(), b"baseline")
+        ignore.unlink()
+        self.flush()
+        self.assertEqual(dst.read_bytes(), b"changed")
+
     def check_write_failure(self, size, limit, overwrite=False, delta=False):
         self.pair()
         src, dst = self.a / "payload", self.b / "payload"

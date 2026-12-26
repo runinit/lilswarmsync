@@ -47,10 +47,14 @@ observed on disposable local nodes unless marked as inspection.
   and both rescans. Upgrading incurs one full rehash for cache v3.
   The parallel suite hit the lock failure tracked in G2a. The isolated
   lock test and the full serial suite passed.
-- [ ] **E3 · P1 · Surface scan errors.** Invalid UTF-8 in `.nolil` caused
+- [x] **E3 · P1 · Surface scan errors.** Invalid UTF-8 in `.nolil` caused
   rescan and flush to succeed with stale bytes. Propagate scanner errors
   and incomplete observations through both commands. Test an unreadable
   or malformed ignore file, unstable paths, recovery and actual peer bytes.
+  Both commands falsely succeeded on the old binary. The two-node test
+  now gets the named error and verifies the edit arrives after repair.
+  A partial observation test preserves the indexed child of an unstable
+  directory. Each full scan uses one set of ignore rules throughout.
 - [ ] **E4 · P1 · Separate liveness from readiness (C4).** On restart a
   missing file passed wait before the scan finished. Keep ping responsive.
   Exclude startup, deferred and failed scan state from successful barriers,

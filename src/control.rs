@@ -159,16 +159,18 @@ async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInf
             let status = crate::live::collect(shared, info).await;
             json!({ "ok": true, "status": status })
         }
-        ControlRequest::Rescan => {
-            let snapshot = rescan(shared).await;
-            json!({ "ok": true, "state_root": hex(snapshot.state_root) })
-        }
+        ControlRequest::Rescan => match rescan(shared).await {
+            Ok(snapshot) => json!({ "ok": true, "state_root": hex(snapshot.state_root) }),
+            Err(err) => scan_error(err),
+        },
         ControlRequest::Flush {
             min_peers,
             timeout_ms,
         } => {
             let started = Instant::now();
-            rescan(shared).await;
+            if let Err(err) = rescan(shared).await {
+                return scan_error(err);
+            }
             barrier(shared, min_peers, timeout_ms, started).await
         }
         ControlRequest::Wait {
@@ -178,18 +180,15 @@ async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInf
     }
 }
 
+fn scan_error(err: io::Error) -> Value {
+    tracing::warn!("requested scan failed: {err}");
+    json!({ "ok": false, "error": format!("scan failed: {err}") })
+}
+
 /// Full rescan under the reconcile gate, waiting for any running sync.
-async fn rescan(shared: &DaemonShared) -> StateSnapshot {
+async fn rescan(shared: &DaemonShared) -> io::Result<StateSnapshot> {
     let _gate = shared.reconcile_gate.lock().await;
-    apply_filesystem_paths(
-        Arc::clone(&shared.state),
-        &shared.publisher,
-        Arc::clone(&shared.group),
-        &shared.local_origin,
-        Vec::new(),
-    )
-    .await;
-    StateSnapshot::from_state(&*shared.state.read().await)
+    apply_filesystem_paths(shared, Vec::new()).await
 }
 
 fn roots(snapshot: &StateSnapshot) -> ([u8; 32], [u8; 32]) {

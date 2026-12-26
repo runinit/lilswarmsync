@@ -27,6 +27,7 @@ const SCAN_CACHE_FILE: &str = "scan-cache-v3.bin";
 const OLD_CACHES: [&str; 2] = ["scan-cache.bin", "scan-cache-v2.bin"];
 
 pub(crate) struct ScanResult {
+    pub(crate) ignore_patterns: Vec<IgnorePattern>,
     pub(crate) entries: BTreeMap<String, Entry>,
     pub(crate) unstable: BTreeSet<String>,
 }
@@ -187,7 +188,11 @@ pub(crate) fn scan_folder(root: &Path, cache: &mut ScanCache) -> io::Result<Scan
     };
     scan_dir(root, root, &ignore_patterns, &mut walk)?;
     warn_skipped_non_utf8(walk.skipped_non_utf8);
-    Ok(ScanResult { entries, unstable })
+    Ok(ScanResult {
+        ignore_patterns,
+        entries,
+        unstable,
+    })
 }
 
 /// Mutable state threaded through one directory walk.
