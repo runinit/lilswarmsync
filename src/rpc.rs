@@ -134,6 +134,8 @@ pub struct RpcClient {
     identity: Arc<Identity>,
     addresses: AddressBook,
     pool: Arc<ConnPool>,
+    pub announcements: Arc<crate::fanout::Fanout<Arc<crate::message::GossipMessage>>>,
+    pub greeted: Arc<Mutex<std::collections::HashSet<NodeId>>>,
     status: Option<Arc<crate::live::StatusState>>,
     #[cfg(test)]
     pub legacy_server: bool,
@@ -147,6 +149,8 @@ impl RpcClient {
             identity,
             addresses,
             pool: Arc::new(ConnPool::default()),
+            announcements: Arc::default(),
+            greeted: Arc::default(),
             status: None,
             #[cfg(test)]
             legacy_server: false,
@@ -366,23 +370,9 @@ impl RpcClient {
             request_id,
             content_hash,
         };
-        // A pooled connection may have been closed by the peer; if the
-        // request or header fails on one, retry once on a fresh connection.
-        let mut attempt = None;
-        if let Some(mut pooled) = self.pool.checkout(peer) {
-            match request_object_header(peer, &mut pooled, &request).await {
-                Ok(header) => attempt = Some((pooled, header)),
-                Err(err) => tracing::debug!("pooled connection to {peer} stale, retrying: {err}"),
-            }
-        }
-        let (mut conn, header) = match attempt {
-            Some(attempt) => attempt,
-            None => {
-                let mut conn = self.connect(peer).await?;
-                let header = request_object_header(peer, &mut conn, &request).await?;
-                (conn, header)
-            }
-        };
+        let (mut conn, header) = self
+            .open_stream_timed(peer, &request, OBJECT_HEADER_TIMEOUT)
+            .await?;
         let size = match header {
             ResponseMessage::ObjectHeader {
                 request_id: actual,
@@ -422,15 +412,24 @@ impl RpcClient {
         request: &RequestMessage,
         header_timeout: Duration,
     ) -> io::Result<(NoiseConnection, ResponseMessage)> {
-        if let Some(mut pooled) = self.pool.checkout(peer) {
-            match request_object_header_timed(peer, &mut pooled, request, header_timeout).await {
-                Ok(header) => return Ok((pooled, header)),
-                Err(err) => tracing::debug!("pooled connection to {peer} stale, retrying: {err}"),
+        // One deadline includes endpoint discovery, a stale pooled
+        // connection, any reconnect and the complete response header.
+        rpc_timeout(header_timeout, "open object stream", peer, async {
+            if let Some(mut pooled) = self.pool.checkout(peer) {
+                match request_object_header_timed(peer, &mut pooled, request, header_timeout).await
+                {
+                    Ok(header) => return Ok((pooled, header)),
+                    Err(err) => {
+                        tracing::debug!("pooled connection to {peer} stale, retrying: {err}")
+                    }
+                }
             }
-        }
-        let mut conn = self.connect(peer).await?;
-        let header = request_object_header_timed(peer, &mut conn, request, header_timeout).await?;
-        Ok((conn, header))
+            let mut conn = self.connect(peer).await?;
+            let header =
+                request_object_header_timed(peer, &mut conn, request, header_timeout).await?;
+            Ok((conn, header))
+        })
+        .await
     }
 
     /// Rebuild object `content_hash` into `dest`, reusing chunks of the
@@ -681,33 +680,31 @@ impl RpcClient {
         peer: NodeId,
         request: RequestMessage,
     ) -> io::Result<ResponseMessage> {
-        // Try a pooled connection first. If it's stale (peer restarted),
-        // discard it and fall through to a fresh connection.
-        if let Some(mut conn) = self.pool.checkout(peer) {
-            let result = rpc_timeout(REQUEST_TIMEOUT, "RPC request", peer, async {
-                conn.send_json(&request).await?;
-                conn.recv_json().await
-            })
-            .await;
-            match result {
-                Ok(response) => {
-                    self.pool.checkin(peer, conn);
-                    return Ok(response);
+        rpc_timeout(
+            REQUEST_TIMEOUT,
+            "RPC including discovery and retry",
+            peer,
+            async {
+                if let Some(mut conn) = self.pool.checkout(peer) {
+                    let result = async {
+                        conn.send_json(&request).await?;
+                        conn.recv_json().await
+                    }
+                    .await;
+                    if let Ok(response) = result {
+                        self.pool.checkin(peer, conn);
+                        return Ok(response);
+                    }
+                    tracing::debug!("pooled connection to {peer} stale, retrying");
                 }
-                Err(_) => tracing::debug!("pooled connection to {peer} stale, retrying"),
-            }
-        }
-
-        let mut conn = self.connect(peer).await?;
-        let result = rpc_timeout(REQUEST_TIMEOUT, "RPC request", peer, async {
-            conn.send_json(&request).await?;
-            conn.recv_json().await
-        })
-        .await;
-        if result.is_ok() {
-            self.pool.checkin(peer, conn);
-        }
-        result
+                let mut conn = self.connect(peer).await?;
+                conn.send_json(&request).await?;
+                let response = conn.recv_json().await?;
+                self.pool.checkin(peer, conn);
+                Ok(response)
+            },
+        )
+        .await
     }
 
     async fn connect(&self, peer: NodeId) -> io::Result<NoiseConnection> {
@@ -1749,6 +1746,45 @@ mod tests {
             Duration::from_secs(1800),
             "capped"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_deadline_includes_pooled_failure_and_rediscovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(Identity::load_or_create(&dir.path().join("local")).unwrap());
+        let remote = Identity::load_or_create(&dir.path().join("remote")).unwrap();
+        let peer = remote.node_id();
+        let client = RpcClient::new(local, crate::endpoints::new_address_book());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = NoiseConnection::accept(socket, &remote).await.unwrap();
+            let request: RequestMessage = conn.recv_json().await.unwrap();
+            assert!(matches!(request, RequestMessage::GetObject { .. }));
+            // Drop the pooled connection without replying. No replacement
+            // address is available, so a retry enters discovery.
+        });
+        let conn = NoiseConnection::connect(&address, &client.identity)
+            .await
+            .unwrap();
+        client.pool.checkin(peer, conn);
+        let request = RequestMessage::GetObject {
+            request_id: 1,
+            content_hash: [0; 32],
+        };
+        let result = timeout(
+            Duration::from_secs(2),
+            client.open_stream_timed(peer, &request, Duration::from_millis(100)),
+        )
+        .await
+        .expect("retry escaped the overall deadline");
+        let Err(err) = result else {
+            panic!("expected a timeout")
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("open object stream"));
+        server.await.unwrap();
     }
 
     #[tokio::test]

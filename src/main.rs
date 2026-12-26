@@ -8,6 +8,7 @@ mod daemon;
 mod delta;
 mod endpoints;
 mod entries;
+mod fanout;
 mod group;
 mod groupkey;
 mod identity;

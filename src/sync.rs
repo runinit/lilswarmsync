@@ -186,6 +186,7 @@ impl DownloadCoordinator {
     }
 }
 
+#[cfg(test)]
 pub async fn reconcile_with_peer(
     rpc: RpcClient,
     state: Arc<RwLock<FolderState>>,

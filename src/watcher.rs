@@ -8,10 +8,16 @@ use notify::{
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 
+const RAW_QUEUE: usize = 1024;
+const MAX_BATCH_PATHS: usize = 2048;
 const IGNORED_DIR_NAMES: &[&str] = &[".lil"];
 
 pub fn spawn(
@@ -32,11 +38,11 @@ fn spawn_watcher(
     debounce_ms: u64,
     tx: Sender<Vec<PathBuf>>,
 ) -> io::Result<thread::JoinHandle<()>> {
-    let (watch_tx, watch_rx) = mpsc::channel();
+    let (watch_tx, watch_rx) = mpsc::sync_channel(RAW_QUEUE);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let dropped = overflow.clone();
     let mut watcher = RecommendedWatcher::new(
-        move |result| {
-            let _ = watch_tx.send(result);
-        },
+        move |result| offer_event(&watch_tx, &dropped, result),
         NotifyConfig::default(),
     )
     .map_err(io::Error::other)?;
@@ -53,6 +59,10 @@ fn spawn_watcher(
             let mut batch = Batch::default();
             batch.add(result);
             drain_debounce_window(&watch_rx, debounce, &mut batch);
+            if overflow.swap(false, Ordering::AcqRel) {
+                tracing::warn!("raw watcher queue full, scheduling full rescan");
+                batch.needs_rescan = true;
+            }
             // An empty path list asks the daemon for a full rescan.
             if batch.needs_rescan {
                 send_batch(&tx, &rescan_pending, Vec::new());
@@ -69,6 +79,29 @@ fn spawn_watcher(
     }))
 }
 
+fn offer_event(
+    tx: &mpsc::SyncSender<notify::Result<Event>>,
+    overflow: &AtomicBool,
+    event: notify::Result<Event>,
+) {
+    if let Ok(e) = &event
+        && !e.need_rescan()
+        && (!is_relevant_event(e) || e.paths.iter().all(|p| is_ignored_event_path(p)))
+    {
+        return;
+    }
+    if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(event)
+        && !overflow.swap(true, Ordering::AcqRel)
+    {
+        // The consumer may have emptied the queue between try_send and
+        // setting the flag. Wake it in that case. A full queue already
+        // guarantees another check, even when this was the final event.
+        let _ = tx.try_send(Ok(
+            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+    }
+}
+
 #[derive(Default)]
 struct Batch {
     paths: Vec<PathBuf>,
@@ -77,6 +110,9 @@ struct Batch {
 
 impl Batch {
     fn add(&mut self, result: notify::Result<Event>) {
+        if self.needs_rescan {
+            return;
+        }
         match result {
             Ok(event) => {
                 tracing::debug!("filesystem event: {:?}", event.kind);
@@ -86,7 +122,13 @@ impl Batch {
                     tracing::warn!("filesystem events were dropped; scheduling full rescan");
                     self.needs_rescan = true;
                 } else if is_relevant_event(&event) {
-                    self.paths.extend(event.paths);
+                    if event.paths.len() > MAX_BATCH_PATHS - self.paths.len() {
+                        tracing::warn!("watcher path batch full, scheduling full rescan");
+                        self.paths.clear();
+                        self.needs_rescan = true;
+                    } else {
+                        self.paths.extend(event.paths);
+                    }
                 }
             }
             Err(err) => {
@@ -230,6 +272,29 @@ mod tests {
             .expect("rescan batch arrives")
             .expect("channel open");
         assert!(rescan.is_empty(), "overflow collapses to a full rescan");
+    }
+
+    #[test]
+    fn raw_overflow_and_long_debounce_require_full_repair() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let overflow = AtomicBool::new(false);
+        let event = || {
+            Ok(
+                Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path("/test/changed".into()),
+            )
+        };
+        offer_event(&tx, &overflow, event());
+        offer_event(&tx, &overflow, event());
+        assert!(overflow.load(Ordering::Acquire));
+        assert_eq!(rx.try_iter().count(), 1);
+        let mut batch = Batch::default();
+        for _ in 0..=MAX_BATCH_PATHS {
+            batch.add(event());
+        }
+        assert!(batch.needs_rescan && batch.paths.is_empty());
+        batch.add(event());
+        assert!(batch.paths.is_empty());
     }
 
     #[test]

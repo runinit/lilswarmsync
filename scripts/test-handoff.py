@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import signal
 import subprocess
 import tempfile
 import time
@@ -42,11 +43,12 @@ class Handoff(unittest.TestCase):
                 self.fail({n: self.status(n) for n in self.processes})
             time.sleep(0.1)
 
-    def start(self, node, seeds="", *extra):
+    def start(self, node, seeds="", *extra, native=False, binary=BINARY):
         folder = self.root / node
         folder.mkdir(exist_ok=True)
-        args = [BINARY, "watch", folder, "--poll", "--interval-ms", "300000",
-                "--group-key-file", self.key, "--name", node, "--announce-interval-secs", "1", *extra]
+        watcher = ["--interval-ms", "500"] if native else ["--poll", "--interval-ms", "300000"]
+        args = [binary, "watch", folder, *watcher, "--group-key-file", self.key,
+                "--name", node, "--announce-interval-secs", "300" if native else "1", *extra]
         for seed in seeds:
             args.extend(["--seed", f"127.0.0.1:{self.status(seed)['port']}"])
         log = self.root / f"{node}.log"
@@ -137,6 +139,81 @@ class Handoff(unittest.TestCase):
         self.assertFalse(current["degraded"])
         self.assertEqual(current["peers"][0]["id"], peer["id"])
         self.assertEqual(current["peers"][0]["state"], "synced")
+
+    @unittest.skipUnless(os.environ.get("LILSWARMSYNC_OLD_BINARY"), "supply a pre-cursor daemon")
+    def test_mixed_directory_protocols(self):
+        self.start("a", binary=os.environ["LILSWARMSYNC_OLD_BINARY"])
+        self.start("b", "a")
+        self.barrier("wait", "b", 1)
+        for source, dest in [("a", "b"), ("b", "a")]:
+            files = {f"{source}-{n:04}": f"{source}/{n}".encode() for n in range(520)}
+            for name, payload in files.items():
+                (self.root / source / name).write_bytes(payload)
+            written = self.barrier("flush", source, 1, timeout=45)
+            self.barrier("wait", dest, 1, written["checkpoint"])
+            for name, payload in files.items():
+                self.assertEqual((self.root / dest / name).read_bytes(), payload)
+
+    def test_offline_burst_and_overflow_repair(self):
+        self.start("a")
+        self.start("b", "a")
+        self.start("c", "ab")
+        for node in "abc":
+            self.barrier("wait", node, 2)
+        self.stop("a")
+        # The socket stays open but the peer cannot answer. Recovery
+        # probes of this peer must leave the writer free to process edits.
+        frozen = self.processes["c"]
+        frozen.send_signal(signal.SIGSTOP)
+        try:
+            self.start("a", native=True)
+            self.assertEqual(len(self.status("a")["peers"]), 2)
+            receiver = self.root / "b/record"
+            log = self.root / "b.log"
+
+            def peak_kib(node):
+                path = Path(f"/proc/{self.processes[node].pid}/status")
+                return int(next(line for line in path.read_text().splitlines()
+                                if line.startswith("VmHWM:")).split()[1])
+
+            def delivered(payload):
+                return receiver.exists() and receiver.read_bytes() == payload
+
+            def until(predicate, label):
+                deadline = time.monotonic() + 10
+                while not predicate():
+                    if time.monotonic() > deadline:
+                        self.fail(f"{label} timed out: {log.read_text()[-800:]}")
+                    time.sleep(0.01)
+
+            print("initial peak KiB", [peak_kib(n) for n in "ab"])
+            for sample in range(3):
+                before = log.stat().st_size
+                for i in range(50):
+                    data = f"{sample}/{i}\n".encode()
+                    (self.root / "a/record").write_bytes(data)
+                start = time.monotonic()
+                until(lambda: b"peer filesystem origin=" in log.read_bytes()[before:], "announcement")
+                announced = time.monotonic()
+                until(lambda: delivered(data), "bytes")
+                print(f"50 edits, announcement {announced-start:.3f}s, bytes {time.monotonic()-start:.3f}s",
+                      "peak KiB", [peak_kib(n) for n in "ab"])
+                self.assertEqual(self.status("a")["state_root"], self.status("b")["state_root"])
+            self.assertNotIn("stale directory", log.read_text())
+            self.assertNotIn("stale node", log.read_text())
+
+            # Deliberately exceed the debounce path budget. No forced
+            # rescan or barrier can repair the file before this assertion.
+            for i in range(3000):
+                (self.root / "a/record").write_bytes(f"overflow {i}".encode())
+            until(lambda: delivered(b"overflow 2999"), "overflow repair")
+            self.assertIn("scheduling full rescan", (self.root / "a.log").read_text())
+            self.assertIsNone(frozen.poll())
+        finally:
+            frozen.send_signal(signal.SIGCONT)
+        for node in "abc":
+            self.barrier("wait", node, 2, timeout=20)
+            self.assertEqual((self.root / node / "record").read_bytes(), b"overflow 2999")
 
     def test_checkpoint_survives_gc_and_rejects_bad_requests(self):
         for node, seeds in zip("abc", ("", "a", "ab")):

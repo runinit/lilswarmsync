@@ -385,17 +385,22 @@ async fn probe(
     mut requested: Option<&mut HashMap<NodeId, [u8; 32]>>,
 ) -> (Vec<String>, Vec<String>) {
     let mut set = JoinSet::new();
-    for &peer in peers {
-        let rpc = shared.publisher.clone();
-        set.spawn(async move {
-            let limit =
-                PEER_PROBE_TIMEOUT.min(round.deadline.saturating_duration_since(Instant::now()));
-            let roots = tokio::time::timeout(limit, rpc.get_root(peer)).await;
-            (peer, roots.ok().and_then(Result::ok))
-        });
-    }
+    let mut pending = peers.iter().copied();
     let (mut matched, mut lagging) = (Vec::new(), Vec::new());
-    while let Some(result) = set.join_next().await {
+    loop {
+        while set.len() < crate::fanout::WIDTH && Instant::now() < round.deadline {
+            let Some(peer) = pending.next() else { break };
+            let rpc = shared.publisher.clone();
+            set.spawn(async move {
+                let limit = PEER_PROBE_TIMEOUT
+                    .min(round.deadline.saturating_duration_since(Instant::now()));
+                let roots = tokio::time::timeout(limit, rpc.get_root(peer)).await;
+                (peer, roots.ok().and_then(Result::ok))
+            });
+        }
+        let Some(result) = set.join_next().await else {
+            break;
+        };
         let Ok((peer, report)) = result else { continue };
         if let Some((state, live, lamport)) = report {
             if round.accepts((state, live)) {
@@ -420,6 +425,9 @@ async fn probe(
             shared.status.probe_failed(peer);
         }
         lagging.push(peer.to_string());
+    }
+    if matched.len() < round.needed {
+        lagging.extend(pending.map(|peer| peer.to_string()));
     }
     matched.sort();
     lagging.sort();

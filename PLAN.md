@@ -246,6 +246,22 @@ unverified. A loopback port change exercises endpoint replacement only.
 
 ## H — Algorithm and load work from source inspection
 
+**Local implementation complete, 2026-12-26. Next is I2.** Formatting,
+all-target Clippy with warnings denied, branch whitespace checks, 167
+unit tests, two lifecycle tests, ten integrity tests, seven handoff and
+load tests and all eleven smoke checks passed. Both opt-in measurement
+tests ran separately in release mode. Cargo audit reported zero
+vulnerabilities and the same five warnings recorded under E.
+
+Use the Linux checks under E. Set `LILSWARMSYNC_OLD_BINARY` to the path
+of a daemon built from `e55f179` for the seventh handoff check. With no
+old binary the mixed-version check is skipped. For the staging guard,
+`SMALL_FILES=4096 BIG_MB=80 bash scripts/bench-scale.sh target/release/lilswarmsync`
+after `cargo build --release --locked` matched all 4,097 files on both
+nodes and the final 80 MiB file after a delta. This single run validates
+content above the staging budget. Representative server performance,
+hosted CI, real Swarm and power-loss testing remain open.
+
 - [x] **H1 · High.** F1 had already replaced the full descendant walk
   with a sorted seek and prefix check. The explicit half-open range from
   `path/` through (excluding) `path0` handles adjacent names, nested
@@ -265,8 +281,9 @@ unverified. A loopback port change exercises endpoint replacement only.
   produced 17,580,697-byte node and 20,208,393-byte entry JSON messages
   against the 16,777,216-byte cap. The paged pull verified the changed
   bytes and final root with zero legacy reads. Tests cover separate child
-  pages, directory mutation between requests and a simulated old server
-  ignoring the new field. Historical binaries remain untested.
+  pages and directory mutation between requests. A Phase G daemon built
+  from `e55f179` exchanged 520 files in each direction with this version.
+  The old whole-node limit still applies to mixed groups.
 - [x] **H3 · Medium.** Refill at most eight fetch jobs and install a
   batch before staging the next one. Limit a batch to 256 files and
   64 MiB including the shared-copy allowance. A larger object can run
@@ -291,11 +308,23 @@ unverified. A loopback port change exercises endpoint replacement only.
   bytes and six calls to 123,768.5 bytes and four calls. Changed indexes
   and caches remain whole snapshots. Defer the journal decision to I2,
   with no fixed entry-count threshold.
-- [ ] **H5 · Medium (C2/C3/D4).** Bound the raw watcher queue and outgoing
-  fanout. Include discovery, retries and headers when evaluating total
-  stall time under the global gate. Run the missing 50-edit burst with
-  an offline peer, measure memory and announcement delay, and verify
-  overflow repair and final content.
+- [x] **H5 · Medium (C2/C3/D4).** Bound raw watcher events, debounce
+  paths, outgoing announcements, probes, startup peer-list work and
+  per-barrier fanout. Initial root discovery moved outside the mutation
+  gate. Each metadata or stream-open deadline includes discovery, pooled
+  retries, reconnect and the header. See [RPC limits](DESIGN.md#rpcs)
+  for the remaining cumulative waits. A busy-startup test caught a lost
+  diagnostic during this change. Restoring the failed-sync record and
+  warning made the original regression pass.
+
+  On Linux loopback with debug binaries, pause C with SIGSTOP and restart
+  A. Three bursts of 50 writes reached B in 1.259–1.262 s each from the
+  final write, including the 500 ms debounce and file stabilization.
+  Announcement observation and verified bytes fell in the same 10 ms
+  sampling window. A and B peak RSS moved from 16,292 and 16,080 KiB to
+  16,776 and 16,804 KiB. A separate 3,000-write overflow triggered a full
+  scan. B received the final bytes before any barrier. After resuming C
+  all three matched the expected bytes and passed all-peer waits.
 
 ## I — Evidence and release gates
 

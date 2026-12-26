@@ -3,6 +3,7 @@
 
 use crate::commands::{DaemonGuard, INVITES_FILE, KEY_FILE, PEERS_FILE};
 use crate::endpoints::{self, AddressBook};
+use crate::fanout::{Fanout, WIDTH};
 use crate::group::{GroupState, MemberEntry, MemberStatus};
 use crate::identity::{Identity, NodeId};
 use crate::live;
@@ -73,58 +74,6 @@ pub struct ProbeRequest {
     use_advertised_root: bool,
 }
 
-/// Coalesces reconcile requests per peer. Announcements arrive far
-/// faster than reconciles complete during a write burst; instead of
-/// queueing one task per announcement behind the reconcile gate (each
-/// then reconciling a stale root), only the latest advertised root per
-/// peer is kept. At most one runner per peer exists at a time; when it
-/// finishes, it loops once more if a newer root arrived meanwhile.
-#[derive(Default)]
-pub struct ProbeCoalescer {
-    peers: std::sync::Mutex<std::collections::HashMap<NodeId, ProbeSlot>>,
-}
-
-#[derive(Default)]
-struct ProbeSlot {
-    running: bool,
-    latest: Option<ProbeRequest>,
-}
-
-impl ProbeCoalescer {
-    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<NodeId, ProbeSlot>> {
-        self.peers.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
-    /// Record `request` as `peer`'s latest. Returns true when the
-    /// caller must spawn the runner (none is active for this peer).
-    fn offer(&self, peer: NodeId, request: ProbeRequest) -> bool {
-        let mut peers = self.lock();
-        let slot = peers.entry(peer).or_default();
-        slot.latest = Some(request);
-        if slot.running {
-            false
-        } else {
-            slot.running = true;
-            true
-        }
-    }
-
-    /// Take the pending request for `peer`. When none is pending, the
-    /// runner is done: the slot is cleared so the next offer spawns a
-    /// fresh runner.
-    fn take_next(&self, peer: NodeId) -> Option<ProbeRequest> {
-        let mut peers = self.lock();
-        let slot = peers.get_mut(&peer)?;
-        match slot.latest.take() {
-            Some(request) => Some(request),
-            None => {
-                peers.remove(&peer);
-                None
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct DaemonShared {
     pub state: Arc<RwLock<FolderState>>,
@@ -141,10 +90,7 @@ pub struct DaemonShared {
     /// Only a background daemon holding the folder lock accepts stop.
     pub stop_folder: Option<[u64; 2]>,
     pub stop_requested: Arc<tokio::sync::Notify>,
-    /// Peers that have received this daemon's state since it started.
-    pub greeted_peers: Arc<std::sync::Mutex<std::collections::HashSet<NodeId>>>,
-    /// Per-peer coalescing of reconcile requests (C2).
-    pub probe_coalescer: Arc<ProbeCoalescer>,
+    probe_coalescer: Arc<Fanout<ProbeRequest>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -381,7 +327,6 @@ pub async fn run_sync(
         local_origin: local_origin.clone(),
         address_book: Arc::clone(&address_book),
         state_dir: state_dir.clone(),
-        greeted_peers: Arc::default(),
         probe_coalescer: Arc::default(),
     };
 
@@ -887,40 +832,47 @@ fn request_peer_lists(
     publisher: RpcClient,
     local_origin: String,
 ) {
-    for peer in peers {
-        let rpc_client = rpc_client.clone();
-        let group = Arc::clone(&group);
-        let publisher = publisher.clone();
-        let local_origin = local_origin.clone();
-        tokio::spawn(async move {
-            match rpc_client.get_peers(peer).await {
-                Ok(members) => {
-                    let update = match group.write().await.merge_members(members) {
-                        Ok(update) => update,
-                        Err(err) => {
-                            tracing::warn!("get-peers peer={} merge failed: {err}", peer);
-                            return;
-                        }
-                    };
-                    if update.changed {
-                        tracing::info!(
-                            "get-peers peer={} updated active={}",
-                            peer,
-                            update.active_peers.len()
-                        );
-                        if update.removed_self {
-                            tracing::warn!("this node is marked removed from the group");
-                        } else {
-                            publish_peers(&publisher, Arc::clone(&group), &local_origin).await;
+    tokio::spawn(async move {
+        let mut requests = tokio::task::JoinSet::new();
+        for peer in peers {
+            if requests.len() >= WIDTH {
+                let _ = requests.join_next().await;
+            }
+            let rpc_client = rpc_client.clone();
+            let group = Arc::clone(&group);
+            let publisher = publisher.clone();
+            let local_origin = local_origin.clone();
+            requests.spawn(async move {
+                match rpc_client.get_peers(peer).await {
+                    Ok(members) => {
+                        let update = match group.write().await.merge_members(members) {
+                            Ok(update) => update,
+                            Err(err) => {
+                                tracing::warn!("get-peers peer={} merge failed: {err}", peer);
+                                return;
+                            }
+                        };
+                        if update.changed {
+                            tracing::info!(
+                                "get-peers peer={} updated active={}",
+                                peer,
+                                update.active_peers.len()
+                            );
+                            if update.removed_self {
+                                tracing::warn!("this node is marked removed from the group");
+                            } else {
+                                publish_peers(&publisher, Arc::clone(&group), &local_origin).await;
+                            }
                         }
                     }
+                    Err(err) => {
+                        tracing::debug!("get-peers peer={} failed: {err}", peer);
+                    }
                 }
-                Err(err) => {
-                    tracing::debug!("get-peers peer={} failed: {err}", peer);
-                }
-            }
-        });
-    }
+            });
+        }
+        while requests.join_next().await.is_some() {}
+    });
 }
 
 fn build_tree_hint(
@@ -943,11 +895,17 @@ fn build_tree_hint(
         nodes: Vec::new(),
     };
     for prefix in prefixes {
-        let Some(node) = state.node(&prefix) else {
+        let Some(node) = state.tree().nodes.get(&prefix) else {
             continue;
         };
+        // Even a JSON array of 32 zeros takes 65 bytes. Avoid cloning
+        // and serializing wide nodes that cannot possibly fit the hint.
+        if node.entries.len() + node.children.len() > MAX_FILESYSTEM_CHANGED_BYTES / 65 {
+            hint.truncated = true;
+            break;
+        }
         let mut candidate = hint.clone();
-        candidate.nodes.push(node);
+        candidate.nodes.push(node.clone());
         if filesystem_changed_len(snapshot, origin, Some(&candidate))
             <= MAX_FILESYSTEM_CHANGED_BYTES
         {
@@ -1004,64 +962,88 @@ fn path_prefixes(path: &str) -> Vec<String> {
 async fn publish(rpc_client: &RpcClient, group: Arc<RwLock<GroupState>>, message: GossipMessage) {
     tracing::debug!("announce send {}", summarize_message(&message));
     let peers = group.read().await.active_peers();
+    let message = Arc::new(message);
     for peer in peers {
-        let rpc_client = rpc_client.clone();
-        let message = message.clone();
-        tokio::spawn(async move {
-            if let Err(err) = rpc_client.announce(peer, message).await {
-                tracing::debug!("announce peer={peer} failed: {err}");
-            }
-        });
+        enqueue_announcement(rpc_client, &group, peer, Arc::clone(&message));
     }
 }
 
-/// Send this daemon's state to `peer` the first time it is heard from.
-/// Otherwise a peer that starts or joins while this node is idle would wait
-/// for the next heartbeat (up to `SYNC_STATE_HEARTBEAT_SECS`) before it
-/// learns this node's root and syncs. The peer is only marked greeted once
-/// the send succeeds, so a peer whose endpoint is not known yet is retried
-/// on its next announcement.
-fn greet_peer(peer: NodeId, shared: &DaemonShared) {
-    if !shared
-        .greeted_peers
+fn enqueue_announcement(
+    rpc: &RpcClient,
+    group: &Arc<RwLock<GroupState>>,
+    peer: NodeId,
+    message: Arc<GossipMessage>,
+) {
+    let job = rpc.announcements.offer(peer, message, |a, b| {
+        std::mem::discriminant(&**a) == std::mem::discriminant(&**b)
+    });
+    let Some(mut job) = job else { return };
+    let rpc = rpc.clone();
+    let group = Arc::clone(group);
+    tokio::spawn(async move {
+        loop {
+            let (peer, message) = job;
+            let greeting = matches!(&*message, GossipMessage::SyncState { .. });
+            let active = group.read().await.is_active_member(&peer);
+            let sent = if active {
+                match rpc.announce(peer, (*message).clone()).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::debug!("announce peer={peer} failed: {err}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if greeting && !sent {
+                rpc.greeted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&peer);
+            }
+            let Some(next) = rpc.announcements.finish(peer) else {
+                break;
+            };
+            job = next;
+        }
+    });
+}
+
+/// Retry the first state greeting on subsequent contact if delivery failed.
+async fn greet_peer(peer: NodeId, shared: &DaemonShared) {
+    if shared
+        .publisher
+        .greeted
         .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(peer)
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&peer)
     {
         return;
     }
-    let shared = shared.clone();
-    tokio::spawn(async move {
-        let snapshot = {
-            let state = shared.state.read().await;
-            StateSnapshot::from_state(&state)
-        };
-        if !snapshot.ready {
-            shared
-                .greeted_peers
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&peer);
+    let snapshot = {
+        let state = shared.state.read().await;
+        if !state.is_ready() {
             return;
         }
-        let message = GossipMessage::SyncState {
-            origin: shared.local_origin.clone(),
-            state_root: snapshot.state_root,
-            live_root: snapshot.live_root,
-            lamport: snapshot.lamport,
-            state_nodes: snapshot.state_nodes,
-            live_nodes: snapshot.live_nodes,
-            gc_watermark: snapshot.gc_watermark,
-        };
-        if let Err(err) = shared.publisher.announce(peer, message).await {
-            tracing::debug!("initial state to peer={peer} failed: {err}");
-            shared
-                .greeted_peers
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&peer);
-        }
-    });
+        StateSnapshot::from_state(&state)
+    };
+    shared
+        .publisher
+        .greeted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(peer);
+    let message = GossipMessage::SyncState {
+        origin: shared.local_origin.clone(),
+        state_root: snapshot.state_root,
+        live_root: snapshot.live_root,
+        lamport: snapshot.lamport,
+        state_nodes: snapshot.state_nodes,
+        live_nodes: snapshot.live_nodes,
+        gc_watermark: snapshot.gc_watermark,
+    };
+    enqueue_announcement(&shared.publisher, &shared.group, peer, Arc::new(message));
 }
 
 async fn handle_announcement(
@@ -1088,7 +1070,7 @@ async fn handle_announcement(
         return Ok(());
     }
     shared.status.note_seen(peer);
-    greet_peer(peer, &shared);
+    greet_peer(peer, &shared).await;
     if let Some(snapshot) =
         merge_remote_gc_watermark(Arc::clone(&shared.state), message_gc_watermark(&message)).await?
     {
@@ -1329,14 +1311,7 @@ fn maybe_probe_remote_rpc(rpc_client: RpcClient, message: GossipMessage, shared:
         return;
     };
 
-    if !shared.probe_coalescer.offer(peer, request) {
-        // A runner for this peer is already active; it will pick up the
-        // roots just recorded instead of (or right after) its current
-        // ones. Nothing queues behind the gate.
-        tracing::debug!("coalesced reconcile request for peer {peer}");
-        return;
-    }
-    spawn_probe_runner(rpc_client, shared, peer);
+    schedule_probe(&rpc_client, &shared, peer, request);
 }
 
 /// Reuse a successful GetRoot from a local wait. Go through the same
@@ -1355,16 +1330,25 @@ pub(crate) fn reconcile_reported_root(
         hint: None,
         use_advertised_root: true,
     };
-    if shared.probe_coalescer.offer(peer, request) {
-        spawn_probe_runner(shared.publisher.clone(), shared.clone(), peer);
-    }
+    schedule_probe(&shared.publisher, shared, peer, request);
 }
 
-/// Run `peer`'s queued reconciles until none are left.
-fn spawn_probe_runner(rpc_client: RpcClient, shared: DaemonShared, peer: NodeId) {
+fn schedule_probe(rpc: &RpcClient, shared: &DaemonShared, peer: NodeId, request: ProbeRequest) {
+    let Some(mut job) = shared.probe_coalescer.offer(peer, request, |_, _| true) else {
+        return;
+    };
+    let shared = shared.clone();
+    let rpc = rpc.clone();
     tokio::spawn(async move {
-        while let Some(request) = shared.probe_coalescer.take_next(peer) {
-            run_probe(&rpc_client, &shared, peer, request).await;
+        loop {
+            let (peer, request) = job;
+            if shared.group.read().await.is_active_member(&peer) {
+                run_probe(&rpc, &shared, peer, request).await;
+            }
+            let Some(next) = shared.probe_coalescer.finish(peer) else {
+                break;
+            };
+            job = next;
         }
     });
 }
@@ -1385,9 +1369,7 @@ fn probe_all_peers(rpc_client: &RpcClient, shared: &DaemonShared, peers: &[NodeI
             hint: None,
             use_advertised_root: false,
         };
-        if shared.probe_coalescer.offer(peer, request) {
-            spawn_probe_runner(rpc_client.clone(), shared.clone(), peer);
-        }
+        schedule_probe(rpc_client, shared, peer, request);
     }
 }
 
@@ -1397,58 +1379,61 @@ async fn run_probe(
     peer: NodeId,
     request: ProbeRequest,
 ) {
-    let ProbeRequest {
-        state_root: remote_state_root,
-        live_root: remote_live_root,
-        lamport: remote_lamport,
-        hint,
-        use_advertised_root,
-    } = request;
+    // Never hold the mutation gate while discovering or checking an
+    // offline peer. A changed directory is pinned again when fetched.
+    let mut remote = sync::RemoteRoot {
+        state_root: request.state_root,
+        live_root: request.live_root,
+        lamport: request.lamport,
+        hint: request.hint,
+    };
+    if !request.use_advertised_root {
+        let same = {
+            let state = shared.state.read().await;
+            state.root_hash() == remote.state_root && state.live_root_hash() == remote.live_root
+        };
+        if !same {
+            match tokio::time::timeout(Duration::from_secs(2), rpc_client.get_root(peer)).await {
+                Ok(Ok((state, live, lamport))) => {
+                    remote.state_root = state;
+                    remote.live_root = live;
+                    remote.lamport = lamport;
+                }
+                failure => {
+                    let error = match failure {
+                        Ok(Err(err)) => err.to_string(),
+                        _ => "root probe timed out".to_owned(),
+                    };
+                    shared.status.record_sync(peer, 0, Some(error.clone()));
+                    tracing::warn!("sync peer={peer} root probe failed: {error}");
+                    return;
+                }
+            }
+        }
+    }
     {
         let _reconcile = shared.reconcile_gate.lock().await;
         let local = {
             let state = shared.state.read().await;
             StateSnapshot::from_state(&state)
         };
-
-        if !local.ready {
+        if !local.ready || !shared.group.read().await.is_active_member(&peer) {
             return;
         }
         let sync_result =
-            if remote_state_root == local.state_root && remote_live_root == local.live_root {
+            if remote.state_root == local.state_root && remote.live_root == local.live_root {
                 Ok(None)
-            } else if use_advertised_root {
-                shared.status.begin_sync(peer);
-                match sync::reconcile_with_advertised_root(
-                    rpc_client.clone(),
-                    Arc::clone(&shared.state),
-                    peer,
-                    sync::RemoteRoot {
-                        state_root: remote_state_root,
-                        live_root: remote_live_root,
-                        lamport: remote_lamport,
-                        hint,
-                    },
-                    shared.downloads.clone(),
-                )
-                .await
-                {
-                    Ok(changes) => Ok(Some(changes)),
-                    Err(err) => Err(err),
-                }
             } else {
                 shared.status.begin_sync(peer);
-                match sync::reconcile_with_peer(
+                sync::reconcile_with_advertised_root(
                     rpc_client.clone(),
                     Arc::clone(&shared.state),
-                    shared.downloads.clone(),
                     peer,
+                    remote,
+                    shared.downloads.clone(),
                 )
                 .await
-                {
-                    Ok(changes) => Ok(Some(changes)),
-                    Err(err) => Err(err),
-                }
+                .map(Some)
             };
 
         match sync_result {
@@ -1545,27 +1530,15 @@ mod tests {
                 use_advertised_root: false,
             }
         }
-        let coalescer = ProbeCoalescer::default();
-        let a = NodeId::from_bytes([1; 32]);
-        let b = NodeId::from_bytes([2; 32]);
-
-        // First offer spawns a runner; further offers only update it.
-        assert!(coalescer.offer(a, req(1)));
-        assert!(!coalescer.offer(a, req(2)));
-        assert!(!coalescer.offer(a, req(3)));
-        // Peers are independent.
-        assert!(coalescer.offer(b, req(7)));
-
-        // The runner sees only the latest root, not 1 and 2.
-        assert_eq!(coalescer.take_next(a).unwrap().lamport, 3);
-        // A root offered while running is taken next...
-        assert!(!coalescer.offer(a, req(4)));
-        assert_eq!(coalescer.take_next(a).unwrap().lamport, 4);
-        // ...and once drained, the slot clears: the next offer spawns.
-        assert!(coalescer.take_next(a).is_none());
-        assert!(coalescer.offer(a, req(5)));
-        assert_eq!(coalescer.take_next(a).unwrap().lamport, 5);
-        assert_eq!(coalescer.take_next(b).unwrap().lamport, 7);
+        let queue = Fanout::default();
+        let peer = NodeId::from_bytes([1; 32]);
+        assert_eq!(queue.offer(peer, req(1), |_, _| true).unwrap().1.lamport, 1);
+        for seq in 2..=50 {
+            assert!(queue.offer(peer, req(seq), |_, _| true).is_none());
+        }
+        assert_eq!(queue.finish(peer).unwrap().1.lamport, 50);
+        assert!(queue.finish(peer).is_none());
+        assert!(queue.offer(peer, req(51), |_, _| true).is_some());
     }
 
     #[test]

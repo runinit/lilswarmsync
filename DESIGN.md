@@ -152,6 +152,16 @@ from peers not in the ledger are capped at 4 KiB, idle connections close
 after 120 s, and at most 256 inbound connections are served at once.
 Clients discard pooled connections idle for more than 60 s.
 
+A metadata request shares a 30-second deadline across discovery, a stale
+pooled attempt, reconnects and the response. Opening an object stream
+uses the same rule for its header. The chunk-list header adds one second
+per 32 MiB, capped at 1,800 seconds total. A subsequent chunk request
+has its own 30-second header deadline. Chunk-list reads and file data
+reads have 60-second timeouts per operation. Delta fallback gets a new
+full-transfer budget. These limits apply per operation. Pages, batches,
+ongoing transfers and local filesystem work can still hold the reconcile
+gate for longer. There is no fixed deadline for an entire pull.
+
 ## Delta Transfers
 
 For objects of at least 256 KiB, the receiver looks for a regular file at
@@ -291,10 +301,13 @@ compares what is on disk with the local index:
 
 Scans read the filesystem without holding the state lock, so peers' RPCs are
 answered while large files hash. Scans and remote applies are serialized by
-the reconcile gate; filesystem events that arrive during a sync are folded
-into one full rescan that runs as soon as the sync finishes. In watcher
-mode, a dropped-events notification from the OS also triggers a full
-rescan, and a safety-net full rescan runs every 10 minutes.
+the reconcile gate. Initial peer root discovery runs outside that gate
+with a two-second deadline. Filesystem events that arrive during a sync
+are folded into one full rescan when the gate is free. The native watcher
+buffers at most 1,024 raw events, gathers up to 2,048 paths per debounce
+window and sends batches through a 64-slot queue. Overflow at any stage
+or a dropped-event notification from the OS requests a full rescan.
+A safety-net full rescan runs every 10 minutes.
 
 ## Announcements
 
@@ -482,9 +495,13 @@ together.
 
 ### Announcement Fanout
 
-Every announcement is sent directly to every active peer. This is simple and
-works for small groups, but large groups or high write volume can produce many
-short TCP connections.
+Eight announcement workers serve peers in rotation. Each peer has at most
+one active send and one pending message per kind. Repeated updates replace
+the pending message. A separate eight-worker queue retains the latest
+pending reconciliation per peer. Startup peer-list requests and each
+barrier also use up to eight concurrent requests. Pending state scales
+with membership. If many peers are slow, waiting peers may miss a short
+barrier deadline. Verify membership, reachability and roots on each node.
 
 ### Backward Compatibility
 
