@@ -1,7 +1,9 @@
 # Testing lilswarmsync on a Docker Swarm
 
-A step-by-step guide for a first test on real servers. It assumes a working
-Swarm of at least 3 nodes and a registry every node can pull from.
+For a two-node Swarm that already hosts other services, use the
+[isolated HTTP and Redis pilot](PILOT.md). The full scenarios below
+require a dedicated test Swarm with at least three nodes. Draining a node
+affects every stack scheduled there.
 
 lilswarmsync is experimental. Use test data only, on folders nothing else
 depends on.
@@ -13,7 +15,8 @@ depends on.
   ports). lilswarmsync's port 7420 runs inside the overlay network and
   needs nothing extra. Only if you turn on `encrypted: "true"` for the
   overlay: IP protocol 50 (ESP) as well.
-- A container registry all nodes can pull from (the image is not published).
+- A registry all nodes can pull from or a copy of the same local image
+  on each node (the image is not published).
 - Run as root on each node: the daemon runs as root in its container, and
   the host-side commands below talk to its root-only control socket.
 
@@ -24,7 +27,7 @@ From a checkout of the branch under test:
 ```bash
 git clone https://github.com/runinit/lilswarmsync
 cd lilswarmsync
-git checkout phase0-server-test       # or the branch/tag you were given
+git switch main                      # or check out the exact commit under test
 git rev-parse --short HEAD            # note this in your test report
 
 export LILSWARMSYNC_IMAGE=registry.example.com/lilswarmsync:$(git rev-parse --short HEAD)
@@ -44,7 +47,7 @@ every node, then deploy with `--resolve-image never`.
 On every node:
 
 ```bash
-mkdir -p /var/lib/lilvol        # must start empty for a first test
+mkdir -m 0700 /var/lib/lilvol   # stop if the directory already exists
 sysctl fs.inotify.max_user_watches   # raise it if you will sync large trees
 ```
 
@@ -105,10 +108,11 @@ and index loading. Only a completed scan makes local state eligible for
 After a scan error, repair the affected path and run
 `lilswarmsync rescan /data`. Upgrade every node for this test.
 
-Logs: `docker service logs -f lilswarmsync_lilswarmsync`. Expect
-`joined group via seed` and no `WARN` lines. A `seed ... did not resolve`
-warning means the stack name and `LILSWARMSYNC_SEEDS` don't match;
-`group key proof rejected` means the nodes have different secrets.
+Use `docker service logs -f lilswarmsync_lilswarmsync` to check startup.
+Task DNS can lag the first lookup. A `seed ... did not resolve` warning
+can clear on the next 30 s seed round. If it persists, check the stack
+name, overlay and `LILSWARMSYNC_SEEDS`. For `group key proof rejected`,
+check that the nodes use the same secret.
 
 Quick sync check:
 
@@ -129,13 +133,13 @@ answer, and a drained node blocks them.
 | # | Scenario | Steps | Expected |
 |---|---|---|---|
 | 1 | Cold start | Deploy on empty folders and run the checks in section 5 from every task | Every expected ID is active, every peer has a reachable overlay address and every all-peer wait succeeds |
-| 2 | Non-root app | Run a container as uid 1000 mounting `/var/lib/lilvol/app1`; create files with modes 0600 and 0755, `touch -d 2022-01-01` one, `chown 1001:1001` another | `stat -c '%u:%g %a %Y'` matches on all nodes, including the chown-only change; `lilswarmsync dump-state /data` shows `owner` and `mtime_ms` |
+| 2 | Non-root app | On one node create `app1` owned by 1000:1000. Mount only that subdirectory in an app running as 1000:1000. Create files with modes 0600 and 0755. Set a historical mtime before publishing one file by rename. Flush and verify. Then as root on the source, `chown 1001:1001` the other file and flush again. | `stat -c '%u:%g %a %Y'` matches on all nodes, including the chown-only change. `lilswarmsync dump-state /data` shows `owner` and `mtime_ms`. |
 | 3 | Task restart, new IP | Record node 2's ID and address. Remove its task with `docker rm -f`, write a file on node 1 during the outage and repeat section 5 after restart | Same ID, updated route on the other nodes, all peers match and the new bytes are present. If the IP stayed the same, address change remains untested |
 | 4 | Large file delta | Create a 256 MB file, then a 2 GB file; after each syncs, overwrite 64 KB in the middle (`dd if=/dev/urandom of=F bs=64k count=1 seek=100 conv=notrunc`) | Same `sha256sum` everywhere; log shows `delta path=... fetched=` far below the size; no `falling back to full` |
 | 5 | Concurrent edit | Write different content to the same file on nodes 1 and 2 at the same time | All nodes converge on one winner (higher version). A `<name>.conflict-<time>.<ext>` copy appears **only if** the losing edit was not yet indexed when the winner arrived; if both edits were already indexed, the loser is simply overwritten — that is expected, not a failure. Never run the same app writable on two nodes at once |
 | 6 | Partition | Block TCP 7420 between node 3 and the others for 2 min (iptables in the task's network namespace, or `docker network disconnect`); edit and delete files on both sides; restore | All converge after healing. Edit-vs-delete is decided by version: an edit made after the delete's version survives, an older edit does not — either outcome is correct if all nodes agree. Also replace a directory while its child gets a higher version on the other side. Verify the replacement and the child's bytes under a sibling conflict directory after rescanning. During the partition `flush --peers 1` on node 1 succeeds and plain `flush` times out listing node 3 |
-| 7 | Drain and wipe | `docker node update --availability drain node3`; wipe `/var/lib/lilvol` on node 3; set it back to `active`; then `lilswarmsync remove /data <old node-3 id>` | Node 3 rejoins with a new ID and pulls everything; after the remove, `peers` shows the old ID as Removed and plain `flush` works again |
-| 8 | Eviction | Stop node 3's task (drain it), then `lilswarmsync remove /data <node-3 id>`; set it back to `active` | Node 3 stays Removed in `peers` on all nodes, even though it still has the key |
+| 7 | Clean reseed | Drain the dedicated third node and verify its task stopped. Remove its old ID on a survivor and confirm removal on both survivors. Retain the offline directory for inspection and provision a new empty one before reactivation. | A new identity joins and pulls the current data. The old ID stays Removed. Verify all-peer waits and compare the full manifest. |
+| 8 | Eviction | Stop node 3's task by draining its dedicated host. Run `lilswarmsync remove /data <node-3 id>` and confirm removal on every survivor before reactivation. | Survivors keep the old ID Removed even with the same group key. For a fresh identity follow the [key rotation procedure](../../SECURITY.md#protecting-and-rotating-the-group-key). |
 | 9 | App move | Writer app on node 1 appends to `/var/lib/lilvol/app1/seq.log`; stop it; run `flush /data --peers 1` on node 1 and require success. Pass its full JSON `checkpoint` value out of band to node 2 and run `wait /data --peers 1 --checkpoint "$CHECKPOINT"`. Verify matching `live_root`, file checksums and final sequence number before starting the app on node 2 | Stop on any mismatch, even when both commands passed. No missing or duplicated records |
 | 10 | Restart all | `docker service update --force lilswarmsync_lilswarmsync` | All rejoin with the same IDs; data unchanged |
 
@@ -162,10 +166,13 @@ Don't post `.lil/private.key` or the group key secret.
 ## 8. Tear down
 
 ```bash
-docker stack rm lilswarmsync
+docker stack rm --detach=false lilswarmsync
 docker secret rm lilswarmsync_group_key
-rm -rf /var/lib/lilvol            # on every node, only if it held test data
 ```
+
+Verify no task or app uses the bind mounts before archiving or deleting
+the disposable folders on each host. Never reuse a stale volume as a
+new member. See [recovering a stale replica](../../README.md#recovering-a-stale-replica).
 
 ## Not yet supported
 

@@ -7,9 +7,9 @@ where they can reach each other directly — a LAN, a Tailscale tailnet, or a
 VPN. Every node keeps a full copy of the folder and a full membership ledger.
 
 There is no central node, relay server, NAT traversal, or discovery service.
-Peers are bootstrapped from join tickets and thereafter exchange addresses
-over their own encrypted connections. Data transfer and announcements use
-direct Noise-encrypted TCP RPCs.
+Peers bootstrap with join tickets or a shared group key and seed addresses.
+They exchange addresses, data and announcements over direct Noise-encrypted
+TCP connections.
 
 ## Model
 
@@ -27,7 +27,7 @@ if it appears as active in the local membership ledger.
 
 - NAT traversal or relaying; peers must be directly routable.
 - Trust announcement payloads as authoritative writes.
-- Implement discovery beyond ticket bootstrap plus endpoint gossip.
+- Discover unrelated groups on the local network.
 
 ## Identity And Transport
 
@@ -74,35 +74,37 @@ node. A DNS name is sufficient if it resolves to every task address.
 
 The sync tree is a path-based directory-mirroring Merkle tree. It provides:
 
-- **A single root hash** describing the complete folder state.
+- **Two roots.** The state tree includes tombstones. The live tree omits
+  them and retains the versions of all live entries.
 - **Locality**: a change to `src/foo/bar.rs` recomputes only the file leaf, the
   `src/foo/` node, the `src/` node, and the root.
 
-### File Leaves
+### Entry hashes
 
-```
-leaf_hash = blake3(content_hash ++ lamport_le64 ++ changed_at_ms_le64 ++ origin_bytes)
-```
+[The tree encoder](src/tree.rs) hashes these fields in order with BLAKE3.
+Integers are big-endian. Strings have a u64 byte length followed by UTF-8.
+Optional values start with a byte of 0 for absent or 1 followed by the value.
 
-- `content_hash`: BLAKE3 of file content; `TOMBSTONE_HASH` for deletions.
-- `lamport_le64`: 8-byte little-endian Lamport clock.
-- `changed_at_ms_le64`: 8-byte little-endian wall-clock timestamp.
-- `origin_bytes`: UTF-8 node ID of the originator.
+1. The string `lil-entry-v2`, relative path and kind string.
+2. Optional 32-byte content hash and optional symlink target string.
+3. Size (u64), optional mode (u32), Lamport clock (u64) and origin string.
+4. Optional owner pair (two u32s) and optional mtime in milliseconds (i64).
 
-Deleted files remain as tombstone leaves until garbage collection can prove the
-active peers have converged on the deletion.
+A deletion uses the kind `tombstone` with absent content hash and target.
 
 ### Directory Nodes
 
-```
-dir_hash = blake3("name1\0" ++ hash1 ++ "name2\0" ++ hash2 ++ ...)
-```
-
-Children are sorted lexicographically by name.
+Hash the raw bytes `lil-node-v1`, then the length-prefixed display prefix
+(`/` or e.g. `/src/`). Append direct entries in name order, then child
+nodes in name order. Each row consists of the string `entry` or `child`,
+the name string and the raw 32-byte hash. Empty directories have nodes too.
 
 ## RPCs
 
-RPCs use Noise-encrypted TCP connections. Clients reuse idle connections and can retry a failed pooled request on a fresh connection.
+Each client keeps up to eight idle connections per peer. At checkout it
+discards connections idle for 60 seconds or longer. A failed pooled
+request or stream header can retry once on a fresh connection within
+the same deadline.
 
 | RPC | Purpose |
 |---|---|
@@ -112,7 +114,7 @@ RPCs use Noise-encrypted TCP connections. Clients reuse idle connections and can
 | `GetNode` | Read a page of entry hashes, child hashes or values for a pinned node, or a whole node for legacy clients |
 | `GetEntriesPage`, `GetEntries` | Legacy offset and whole-node entry requests |
 | `GetObject` | Stream file content by content hash |
-| `GetChunkList` | Stream an object's FastCDC chunk list (36-byte records: `u32` length + BLAKE3) |
+| `GetChunkList` | Stream an object's FastCDC chunk list (36-byte records with a big-endian `u32` length and BLAKE3 hash) |
 | `GetChunks` | Stream ascending, non-overlapping byte ranges of an object |
 | `KeyJoin` | Join by group-key proof; answered with the ledger and the responder's proof |
 | `Announce` | Deliver a sync-state, filesystem-changed, peers, or endpoints announcement |
@@ -150,7 +152,6 @@ The server bounds every connection: the handshake and identity exchange
 share a 10 s deadline, the identity payload is capped at 1 KiB, requests
 from peers not in the ledger are capped at 4 KiB, idle connections close
 after 120 s, and at most 256 inbound connections are served at once.
-Clients discard pooled connections idle for more than 60 s.
 
 A metadata request shares a 30-second deadline across discovery, a stale
 pooled attempt, reconnects and the response. Opening an object stream

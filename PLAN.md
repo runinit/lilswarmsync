@@ -1,6 +1,9 @@
 # Hardening plan for server testing
 
-**Active work on `phase0-server-test`. Use disposable test data only.**
+**Two-node pilot verified with disposable data. Keep real workloads
+outside the pilot.** See [the pilot runbook](deploy/swarm/PILOT.md)
+and [the remaining gates](#i--evidence-and-release-gates).
+
 The review of `0fa8025` covered all 24 modules and 31 commits since
 `8a8bffa`. It reopened B1, B2 and C4. The original A–D plan follows
 as history. The gates below supersede its readiness and performance
@@ -342,7 +345,7 @@ hosted CI, real Swarm and power-loss testing remain open.
   and 2 GiB delta runs. Separate CPU, disk, lock and network costs.
   Record sample counts and environment. The prior 76 s run did not
   isolate per-file network latency. Repeat on representative servers.
-- [ ] **I3.** Correct DESIGN.md hash fields, byte order, pooled connections,
+- [x] **I3.** Correct DESIGN.md hash fields, byte order, pooled connections,
   paging and GC limits. Document shared secret storage and rotation in
   SECURITY.md. Align README and the Swarm guide with actual readiness,
   handoff, ignore, discovery and restore semantics.
@@ -353,6 +356,37 @@ hosted CI, real Swarm and power-loss testing remain open.
   reseed. Confirm eviction on every survivor before reactivation and
   exercise key rotation. Preserve the build ID, diagnostics and teardown
   instructions. Test power interruption separately from kill -9.
+
+### Two-node pilot, 2026-12-29
+
+The release binary came from `2ed11c8589cf` using the Swarm Dockerfile
+and Rust 1.94.1. Its SHA-256 on both hosts was
+`68512d1c2f13ddd1b91d2fd3a59be2f5f0beba01c7a57cd02554c5c68b6512f8`.
+Formatting, strict Clippy, 167 unit, 2 lifecycle, 10 integrity, 7 handoff
+and 11 smoke checks passed locally, including the separate mixed-version
+check against `e55f179`. Two profiling tests were ignored. Cargo audit
+reported the five warnings listed under E and no vulnerabilities.
+
+Two Linux amd64 hosts running Docker 29.10.1 used separate local Btrfs
+directories. Task DNS recovered on the first 30 s retry. Both tasks
+reported each other's expected IDs and matching roots. Disk checks
+confirmed non-root writes, modes 0600 and 0755, a 2022 file mtime,
+a separate chown-only change and deletion. A 64 KiB edit in 16 MiB
+of random data fetched 80,300 bytes. Both SHA-256 comparisons passed.
+
+The Redis writer saved records 1–4 and stopped. The destination accepted
+the writer's checkpoint, rejected the earlier checkpoint, passed
+`redis-check-rdb` and loaded exactly 1–4. The fifth record and new
+snapshot then replicated in reverse. While one sync task was down, a
+one-peer flush timed out. The replacement kept its identity, learned a
+new address and caught up with an atomic page replacement. Both HTTP
+readers served the new bytes. [The pilot check](scripts/check-pilot.sh)
+passed and rejected the reversed writer assignment.
+
+I4 remains open for a controlled partition, drain, reseed, eviction,
+rotation and power interruption. Use dedicated hosts for disruptive
+checks. I2 and independent restore validation remain open. This trial
+covered explicit snapshots with one writer and manual handoff only.
 
 **Acceptance order.** Run focused tests, locked suite, format and
 all-target Clippy for each code step. Run the local smoke and fault suite

@@ -129,8 +129,9 @@ ordinary `wait`. Require upgraded peers and never fall back to plain wait.
 ### Group-key joining (no invite tickets)
 
 ```bash
-lilswarmsync keygen > group.key
-lilswarmsync watch /data --group-key-file group.key --seed host1:7420 --seed host2:7420
+# Once, outside the sync root. Install this same key privately on each node.
+(umask 077 && set -C && lilswarmsync keygen > group.key)
+lilswarmsync watch /data --port 7420 --group-key-file group.key --seed host1:7420 --seed host2:7420
 # or: LILSWARMSYNC_GROUP_KEY_FILE=... LILSWARMSYNC_SEEDS=tasks.lilswarmsync_lilswarmsync:7420
 ```
 
@@ -153,15 +154,19 @@ ticket re-admits that ID. To evict a node:
 1. Stop it first. A node that is still running can key-join a member that
    has not heard of the removal yet, and the newer join wins.
 2. Run `lilswarmsync remove <folder> <node-id>` on any member.
-3. If whoever controls that node could start it again with a fresh identity
-   (a wiped `.lil`), rotate the key: the key admits any new node ID.
+3. Confirm the removal on every survivor before reconnecting that node.
+   If it could start with a fresh identity, [rotate the group key](SECURITY.md#protecting-and-rotating-the-group-key).
 
 ### Docker Swarm
 
 [`deploy/swarm/`](deploy/swarm/) has a Dockerfile and a stack file. They run
 one lilswarmsync task per node (`mode: global`) over a bind-mounted
 `/var/lib/lilvol`, with the group key as a Docker secret and seeds from
-Swarm DNS. These two files have not been tested on a real Swarm yet.
+Swarm DNS. The [two-node pilot](deploy/swarm/PILOT.md) uses a separate
+directory and secret. It exercises a read-only HTTP site and manual
+Redis snapshots on an isolated Swarm. Keep real application data out
+of the pilot. A checkpoint does not prevent concurrent writers or
+provide automatic failover.
 
 Mount a subfolder such as `/var/lib/lilvol/myapp` into application
 containers, not `/var/lib/lilvol` itself: the top folder holds `.lil`, with
@@ -404,7 +409,8 @@ converged until the missing path is repaired or withdrawn and roots agree.
 - File content is streamed over encrypted TCP without buffering the whole file in
   memory; BLAKE3 hash is verified before the temp file is renamed into place.
 - Up to 8 file downloads run in parallel per reconciliation pass.
-- Periodic `SyncState` broadcasts (default every 10 s) drive repair: any node
+- Periodic `SyncState` announcements (checked every 10 s by default, with
+  a 60 s heartbeat) drive repair. Any node
   with a different root hash initiates a Merkle tree sync. Filesystem-change
   announcements also include a small bounded tree hint to reduce follow-up RPCs.
 - **Conflicts**: concurrent edits are resolved by version (Lamport clock,
@@ -432,11 +438,10 @@ converged until the missing path is repaired or withdrawn and roots agree.
 
 ## Limits
 
-- Entry lists are fetched in pages, so a single directory can hold far
-  more files than fit in one 16 MiB protocol message. The next ceiling
-  is the directory's tree node itself (one hash per entry in a single
-  message, roughly a few hundred thousand files per directory); past
-  that, that directory fails to sync.
+- Upgraded peers fetch entry hashes, child hashes and entry values in
+  pages of up to 256 rows. A changed directory can interrupt a pull.
+  Legacy whole-directory responses still have a 16 MiB message limit.
+  Upgrade every peer before relying on paging.
 - Filenames must be valid UTF-8 and cannot contain backslashes, even
   on Unix. A scan warns and skips unsupported names. The files remain
   local. Rename them to include them in the next sync.
