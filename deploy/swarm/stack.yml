@@ -22,6 +22,8 @@
 # Pass its checkpoint to `lilswarmsync wait /data --peers 1 --checkpoint ROOT`
 # on the destination. Run commands in the corresponding local task. Without
 # --peers, every member must answer, and one drained node blocks them.
+# For a pinned folder, change the writer ID on the destination first
+# and then every replica before restarting the app. See PILOT.md.
 #
 # Step-by-step test guide: deploy/swarm/TESTING.md
 #

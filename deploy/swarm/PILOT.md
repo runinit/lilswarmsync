@@ -16,9 +16,13 @@ scripts/check-pilot.sh "$WRITER" "$OTHER"
 The check polls both daemons with `wait` (which can trigger catch-up),
 checks the two IDs against each other, compares binary hashes, live roots,
 file hashes, ownership, modes and file mtimes to the second, and checks
-both HTTP responses against disk. It verifies one running Redis task,
-checks its RDB and prints the current list. Compare the IDs and list to
-your own records. Matching replicas alone cannot detect a shared rollback.
+both HTTP responses against disk. It requires both writer pins and one
+Redis service task, checks the RDB, then starts a temporary Redis with
+networking disabled and the writer's volume mounted read-only. It compares
+all keys, types and values against live Redis. This is only for the tiny
+pilot with persistent strings and lists in DB 0. Keep writes paused while
+checking. Compare the IDs and printed list to your own records. Matching
+replicas alone cannot detect a shared rollback.
 
 ## First install
 
@@ -88,7 +92,23 @@ pilot_sync lilswarmsync peers /data
 pilot_sync lilswarmsync status /data
 ```
 
-6. Initialize directories on **A only**. Check the page and numeric
+6. Pin the whole pilot folder to A. For an existing unpinned pilot,
+   upgrade both sync tasks first, pause writes and verify the application
+   data against your last known good snapshot. Start with two identical
+   trees. Never enable two-way sync to reconcile divergent databases.
+
+```bash
+# On A. Carry these exact values to B outside the synced tree.
+WRITER_ID=$(pilot_sync lilswarmsync peers /data | awk '/\[self\]/{print $2}')
+CHECKPOINT=$(pilot_sync lilswarmsync flush /data --peers 1 | jq -er 'select(.ok) | .checkpoint')
+printf '%s\n' "$WRITER_ID" "$CHECKPOINT"
+# On A first, then B
+pilot_sync lilswarmsync set-writer /data "${WRITER_ID:?}" --checkpoint "${CHECKPOINT:?}"
+pilot_sync lilswarmsync wait /data --peers 1 --checkpoint "$CHECKPOINT" |
+  jq -e --arg w "$WRITER_ID" 'select(.ok and .writer_id == $w)'
+```
+
+7. Initialize directories on **A only**. Check the page and numeric
    ownership on B before starting the apps. Use the actual Swarm
    hostname of A for `REDIS_NODE` on the manager. Leave the existing
    stacks alone if the pilot is already running.
@@ -137,12 +157,45 @@ pilot_sync sha256sum /data/redis/dump.rdb /data/site/index.html
 pilot_sync stat -c '%u:%g %a %Y %n' /data/redis/dump.rdb /data/site/index.html
 ```
 
-Stop on any mismatch. On success set `REDIS_NODE` to B's Swarm hostname
+Stop on any mismatch. While Redis is stopped, repeat step 6 with B's
+full node ID and the verified handoff checkpoint. Pin **B first, then A**.
+Require the same writer ID and checkpoint on both. Set `REDIS_NODE` to B's Swarm hostname
 on the manager, export it and repeat the **app stack** deploy command.
 On B, verify `pilot_redis LRANGE pilot:records 0 -1` returns exactly 1–4
 before appending 5 and issuing `SAVE`. Flush B and run the check with B
 first. Never change placement with a live writer. A checkpoint cannot
 fence a second writer or make a multi-file database transaction atomic.
+
+## Unplanned promotion
+
+1. Prevent Swarm from restarting the old Redis task. Keep its sync task
+   isolated. Verify there is no running writer on either host. An
+   unreachable node needs an independent fence before promotion.
+2. Keep a copy of the surviving RDB outside the sync tree. Verify its
+   checksum, load it in isolation and compare the last record with the
+   application log. A successful Redis SAVE can still be missing on the
+   survivor. Decide whether the recovered history is acceptable.
+3. On the survivor, use `pilot_sync lilswarmsync flush /data --peers 0`.
+   Recheck that the RDB hash still matches the copy you inspected.
+   Use the returned local checkpoint and the survivor's own ID in the
+   `set-writer` command from step 6, on the survivor only. Verify with
+   `wait /data --peers 0 --checkpoint "$CHECKPOINT"` while the peer is
+   down. This local check proves no replication.
+4. Start the single Redis task on the survivor. Verify the recovered
+   records before writing. Save and verify the first new write.
+5. Keep the old Redis task stopped. The previous writer still pins itself
+   on restart. Two self-pinned nodes leave different histories separate
+   and a one-peer wait times out. Never treat a healthy process as proof
+   of agreement. Preserve both copies before choosing or merging records.
+   If you can reconcile all differences in the app, save and independently
+   restore the merged data. Only then authorize the former node to follow
+   the promoted ID with `set-writer` using the former node's reviewed
+   **local** checkpoint. Normal version ordering still applies. If in
+   doubt or the new checkpoint fails to converge, keep the old node
+   isolated and [reseed it](../../README.md#recovering-a-stale-replica)
+   from the approved writer. Pin any fresh replica to that writer and
+   confirm the exact checkpoint on both sides. Run the pilot check and
+   verify the expected last record before a planned move back.
 
 ## Diagnose and remove
 

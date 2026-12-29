@@ -149,6 +149,13 @@ wait on C can match D. A wait on C with A's checkpoint must time out.
 Restore B and verify C now passes the same checkpoint with record 2
 on disk. Keep application writers stopped throughout the handoff.
 
+These scenarios use default two-way sync. For a separate single-writer
+test, follow [the pilot procedure](PILOT.md#unplanned-promotion). Keep
+the former app stopped. After promotion, reconnect the former sync task
+with its original self-pin and divergent snapshot. Require degraded
+health, a failed one-peer wait and unchanged files on both sides.
+Verify each snapshot by loading it in isolation before reconciliation.
+
 ## 7. When something fails
 
 Collect, from every node:

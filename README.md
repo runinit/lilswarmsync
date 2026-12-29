@@ -120,11 +120,55 @@ supplied checkpoint.
 
 Raw protocol: `{"cmd":"ping"}`, `{"cmd":"status"}`, `{"cmd":"rescan"}`,
 `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`,
+`{"cmd":"set_writer","writer_id":"<full node ID>","checkpoint":"<64 hex digits>"}`,
 `{"cmd":"wait","min_peers":1,"timeout_ms":30000}`, or
 `{"cmd":"wait_checkpoint","checkpoint":"<64 hex digits>","min_peers":1,"timeout_ms":30000}`.
 Each answer is one JSON line with `"ok"`. Use the dedicated verb for
 checkpointed waits. An old daemon can silently ignore extra fields on
 ordinary `wait`. Require upgraded peers and never fall back to plain wait.
+
+### Single-writer folders
+
+By default, peers exchange edits in both directions. For a folder owned
+by one application writer, pin **every daemon** to that writer's full
+node ID. This covers the entire folder, including ignore rules and
+deletions. Use separate roots for apps that move independently.
+
+1. Upgrade all nodes and stop application writes. Verify a common
+   checkpoint and the application data as above. Record the writer's
+   64-digit ID from its own `peers` output (`[self]`).
+2. Run this on the writer first, then locally on each replica with the
+   same ID and checkpoint.
+
+   ```bash
+   lilswarmsync set-writer /data "${WRITER_ID:?}" --checkpoint "${CHECKPOINT:?}"
+   lilswarmsync wait /data --checkpoint "$CHECKPOINT"
+   ```
+
+3. Require success and the expected `writer_id` on **each node** before
+   starting the app. Repeat the sequence with the destination ID during
+   a planned move. A barrier compares trees. Its `writer_id` reports
+   only the local configuration.
+
+The command rescans under the same lock as incoming changes and requires
+the approved local live root and an active member ID. The writer pulls
+no remote changes. Replicas pull directly from that authenticated peer
+only. Normal version checks still apply. A conflicting replica can stay
+out of sync until you [reseed it](#recovering-a-stale-replica).
+
+The pin survives restarts in `.lil/writer-id`. Keep it with the local
+identity. A fresh volume starts in two-way mode and an older binary
+ignores the pin. Never downgrade or restore a stale volume into a live
+group. To return to two-way sync, stop all writers, verify convergence,
+stop every daemon, and remove only the pin file on each member.
+
+**After a crash**, fence the old app and isolate its sync task first.
+Validate the surviving application snapshot, accept any loss explicitly
+and pin the survivor to itself **before** allowing writes or reconnecting
+the old node. Keep both histories for review. See the [pilot recovery
+steps](deploy/swarm/PILOT.md#unplanned-promotion). This is manual
+source selection. It cannot stop an application, elect a leader, or
+recover a save that never reached the survivor.
 
 ### Group-key joining (no invite tickets)
 
@@ -249,8 +293,9 @@ State is stored inside the synced folder under `.lil/`:
 | `entries.bin` | Persisted entry index (survives restarts) |
 | `lamport` | Persisted Lamport clock |
 | `gc-watermark.bin` | Persisted tombstone garbage-collection watermark |
+| `writer-id` | Optional local writer pin for this folder |
 | `status.json` | Disposable snapshot of daemon activity and peer health |
-| `control.sock` | Local control socket (ping, flush, wait, wait_checkpoint, rescan, status, stop) |
+| `control.sock` | Local control socket (ping, flush, wait, wait_checkpoint, set_writer, rescan, status, stop) |
 
 ## Adding a Second Node
 
@@ -289,6 +334,7 @@ lilswarmsync peers  <folder>
 lilswarmsync remove <folder> <id>
 lilswarmsync flush  <folder> [--peers N] [--timeout-secs S]
 lilswarmsync wait   <folder> [--checkpoint LIVE_ROOT] [--peers N] [--timeout-secs S]
+lilswarmsync set-writer <folder> <writer-id> --checkpoint LIVE_ROOT
 lilswarmsync rescan <folder>
 lilswarmsync ping   <folder> [--timeout-secs S]
 lilswarmsync keygen

@@ -225,6 +225,28 @@ ordinary wait. There is no peer protocol change or automatic fallback.
 Upgrade every participant because older peers can answer before startup
 verification. A successful barrier grants no writer lease.
 
+The optional `set_writer` control request takes `writer_id` and
+`checkpoint`. It drains in-flight pulls, rescans under the reconcile gate,
+verifies local readiness, the approved live root and active membership,
+then atomically persists the full ID before releasing the gate. On restart
+the daemon loads this policy before opening its listener. A missing file
+keeps two-way sync for existing installations. Invalid pins fail startup.
+
+Startup probes, announcements and barrier-triggered pulls check the
+authenticated peer against the pin **after acquiring the gate**. A
+self-pinned node accepts no remote edits. Followers accept data and GC
+watermarks only from the pinned peer. Only the writer initiates deletion
+collection once every active peer has acknowledged the tree. Peers still
+exchange roots so divergence is visible. Entry versions, conflict ordering,
+tree hashes and the peer protocol are unchanged.
+
+The pin is local operator configuration. `wait` and `flush` recheck it
+with the local roots and return `writer_id` (null for two-way sync).
+Check each member independently. Two self-pinned nodes can agree on a
+checkpoint yet refuse each other's next edit. A local pin cannot prevent
+another application from writing, choose a winner across a partition or
+merge divergent databases.
+
 Control status, the terminal view and the local snapshot use the same
 peer states. Each active peer has a candidate address, last contact and
 last root receipt when available. A direct `GetRoot` response can update
@@ -413,6 +435,7 @@ All state lives in `<sync-folder>/.lil/`:
 | `lamport` | persisted Lamport clock |
 | `scan-cache-v3.bin` | optional local hashes bound to verified file metadata |
 | `gc-watermark.bin` | per-origin GC watermark and local deletion versions by path |
+| `writer-id` | optional, local-only full node ID of the approved writer |
 | `status.json` | Live daemon snapshot with readiness, degraded status, sync activity, peer routes, root reports, contact and sync outcomes. Checked every second, rewritten on change and removed on shutdown. |
 
 ### `peers.json` Schema

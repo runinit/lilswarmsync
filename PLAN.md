@@ -388,6 +388,38 @@ rotation and power interruption. Use dedicated hosts for disruptive
 checks. I2 and independent restore validation remain open. This trial
 covered explicit snapshots with one writer and manual handoff only.
 
+### Crash and rejoin, 2026-12-29
+
+With two-way sync, the former writer's last local RDB and the promoted
+writer's first save tied on Lamport time. The former writer's higher
+node ID won. Both files then matched, but restoring either lost the
+post-promotion write that remained in memory. A local replay with the
+same files reproduced the rollback.
+
+The [single-writer procedure](deploy/swarm/PILOT.md#unplanned-promotion)
+passed on the same two-node Swarm with `b624170d1cf1`. Both nodes pinned
+the original writer. After SIGKILL of that Redis task and its local sync
+task, the survivor recovered 16 of 26 acknowledged test records. Its
+operator-directed promotion took about nine seconds to the first observed
+write. On rejoin both RDBs had version 27. Both peers reported degraded
+health, rejected a one-peer wait and retained their original bytes. The
+wrong checkpoint could not change the former writer's pin.
+
+Independent restores recovered records 17–24 from the old disk. We
+inserted those records before the new write on the survivor and verified
+the merged save, then explicitly authorized the old node to follow it.
+The planned move back loaded all 24 saved records and the new write.
+Records 25–26 never reached an RDB. The upgraded pilot check also caught
+an unsaved key with identical disk copies. The original two keys and
+all five healthy tasks were verified after cleanup.
+
+Local gates passed with 169 unit tests, two lifecycle tests, ten
+integrity tests, nine handoff tests including the separate `e55f179`
+compatibility check, 11 smoke checks, formatting and strict Clippy.
+Two profiling tests remained ignored. Audit reported the five existing
+warnings. I4 remains open for host-level failures and the other scenarios
+above. Manual isolation and application reconciliation were essential.
+
 **Acceptance order.** Run focused tests, locked suite, format and
 all-target Clippy for each code step. Run the local smoke and fault suite
 before a server trial. Require E, F and the handoff guarantees in G,
