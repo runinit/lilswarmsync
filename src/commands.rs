@@ -213,6 +213,9 @@ pub fn status_cmd(folder: &Path) -> io::Result<()> {
         &hex(root)[..16]
     );
     if let Some(live) = &live {
+        if let Some(writer) = &live.writer_id {
+            println!("writer    {writer}");
+        }
         let activity = match &live.syncing {
             _ if !live.ready => "waiting for verified local state".to_string(),
             Some(syncing) => format!(

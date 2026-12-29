@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::entries::{same_observed_state, tombstone_entry, validate_symlink_target};
+use crate::identity::NodeId;
 use crate::ignore::{
     IGNORE_FILE_NAME, STATE_DIR, load_ignore_patterns, should_ignore, valid_sync_path,
 };
@@ -25,6 +26,7 @@ static NEXT_RECV_ID: AtomicU64 = AtomicU64::new(1);
 /// Prefix of the current `entries.bin` format. Older files have no prefix
 /// and are migrated on load (bincode cannot detect added fields itself).
 const INDEX_MAGIC: &[u8] = b"LILIDX2\0";
+const WRITER_FILE: &str = "writer-id";
 
 /// `Entry` as stored by lilswarmsync 0.5 (before `meta`).
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -132,6 +134,7 @@ pub struct FolderState {
     pending: PendingWrites,
     root: PathBuf,
     origin: String,
+    writer: Option<NodeId>,
     lamport: u64,
     persisted_lamport: u64,
     gc: GcState,
@@ -183,6 +186,13 @@ impl FolderState {
         let root = fs::canonicalize(root)?;
         let state_dir = root.join(STATE_DIR);
         fs::create_dir_all(&state_dir)?;
+        let writer_path = state_dir.join(WRITER_FILE);
+        let writer = match fs::symlink_metadata(&writer_path) {
+            Ok(meta) if meta.is_file() => Some(fs::read_to_string(writer_path)?.parse()?),
+            Ok(_) => return Err(io::Error::other("expected a regular .lil/writer-id file")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
         cleanup_recv_files(&state_dir);
         let saved_lamport = load_saved_lamport(&state_dir)?;
         let gc = load_gc_state(&state_dir)?;
@@ -210,6 +220,7 @@ impl FolderState {
             pending: PendingWrites::default(),
             root,
             origin,
+            writer,
             lamport: saved_lamport.max(max_entry_lamport).max(watermark),
             persisted_lamport: saved_lamport,
             gc,
@@ -264,6 +275,29 @@ impl FolderState {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn writer(&self) -> Option<NodeId> {
+        self.writer
+    }
+
+    /// Local policy, never supplied by a peer or inferred from entry versions.
+    pub fn set_writer(&mut self, writer: NodeId, checkpoint: [u8; 32]) -> io::Result<()> {
+        if !self.is_ready() || self.live_root_hash() != checkpoint {
+            return Err(io::Error::other(
+                "local tree does not match the approved checkpoint",
+            ));
+        }
+        write_atomic(
+            &self.root.join(STATE_DIR).join(WRITER_FILE),
+            writer.to_string().as_bytes(),
+        )?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    pub fn accepts_source(&self, peer: NodeId) -> bool {
+        self.writer.is_none_or(|id| id == peer)
     }
 
     pub fn root_hash(&self) -> [u8; 32] {
@@ -1124,6 +1158,11 @@ impl FolderState {
     }
 
     pub fn gc_tombstones_for_converged_root(&mut self) -> io::Result<usize> {
+        // Replicas must acknowledge the deletion before pruning it. Only
+        // the writer originates a watermark, then followers adopt it.
+        if self.writer.is_some_and(|id| id.to_string() != self.origin) {
+            return Ok(0);
+        }
         let mut watermark = GcWatermark::new();
         for entry in self.entries.values() {
             if entry.kind != EntryKind::Tombstone {
@@ -1668,8 +1707,8 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_clock_and_watermark_are_not_silently_reset() {
-        for name in ["lamport", "gc-watermark.bin"] {
+    fn corrupt_clock_watermark_and_writer_are_not_silently_reset() {
+        for name in ["lamport", "gc-watermark.bin", WRITER_FILE] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             fs::create_dir(root.join(STATE_DIR)).unwrap();
@@ -1677,6 +1716,25 @@ mod tests {
             let err = FolderState::load_index(root.to_owned(), "a".into()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn writer_pin_needs_a_verified_checkpoint_and_a_durable_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        let writer = NodeId::from_bytes([7; 32]);
+        let mut state = FolderState::load_index(root.clone(), "replica".into()).unwrap();
+        let checkpoint = state.live_root_hash();
+        assert!(state.set_writer(writer, checkpoint).is_err());
+        state.rescan().unwrap();
+        let pin = root.join(STATE_DIR).join(WRITER_FILE);
+        fs::create_dir(&pin).unwrap();
+        assert!(state.set_writer(writer, checkpoint).is_err());
+        assert!(state.writer().is_none());
+        assert!(FolderState::load_index(root.clone(), "replica".into()).is_err());
+        fs::remove_dir(&pin).unwrap();
+        fs::write(pin, "invalid").unwrap();
+        assert!(FolderState::load_index(root, "replica".into()).is_err());
     }
 
     #[test]

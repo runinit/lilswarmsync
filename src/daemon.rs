@@ -1071,8 +1071,12 @@ async fn handle_announcement(
     }
     shared.status.note_seen(peer);
     greet_peer(peer, &shared).await;
-    if let Some(snapshot) =
-        merge_remote_gc_watermark(Arc::clone(&shared.state), message_gc_watermark(&message)).await?
+    if let Some(snapshot) = merge_remote_gc_watermark(
+        Arc::clone(&shared.state),
+        peer,
+        message_gc_watermark(&message),
+    )
+    .await?
     {
         publish_sync_state(
             &shared.publisher,
@@ -1164,6 +1168,7 @@ fn message_gc_watermark(message: &GossipMessage) -> Option<&GcWatermark> {
 
 async fn merge_remote_gc_watermark(
     state: Arc<RwLock<FolderState>>,
+    peer: NodeId,
     gc_watermark: Option<&GcWatermark>,
 ) -> io::Result<Option<StateSnapshot>> {
     let Some(gc_watermark) = gc_watermark else {
@@ -1174,7 +1179,7 @@ async fn merge_remote_gc_watermark(
     }
 
     let mut state = state.write().await;
-    if !state.is_ready() {
+    if !state.is_ready() || !state.accepts_source(peer) {
         return Ok(None);
     }
     let (changed, pruned) = state.merge_gc_watermark(gc_watermark)?;
@@ -1413,28 +1418,34 @@ async fn run_probe(
     }
     {
         let _reconcile = shared.reconcile_gate.lock().await;
-        let local = {
+        let (local, allowed) = {
             let state = shared.state.read().await;
-            StateSnapshot::from_state(&state)
+            // This covers startup, announcements and wait-triggered pulls.
+            // Check after queuing, since the operator may just have promoted us.
+            (
+                StateSnapshot::from_state(&state),
+                state.accepts_source(peer),
+            )
         };
         if !local.ready || !shared.group.read().await.is_active_member(&peer) {
             return;
         }
-        let sync_result =
-            if remote.state_root == local.state_root && remote.live_root == local.live_root {
-                Ok(None)
-            } else {
-                shared.status.begin_sync(peer);
-                sync::reconcile_with_advertised_root(
-                    rpc_client.clone(),
-                    Arc::clone(&shared.state),
-                    peer,
-                    remote,
-                    shared.downloads.clone(),
-                )
-                .await
-                .map(Some)
-            };
+        let sync_result = if !allowed
+            || (remote.state_root == local.state_root && remote.live_root == local.live_root)
+        {
+            Ok(None)
+        } else {
+            shared.status.begin_sync(peer);
+            sync::reconcile_with_advertised_root(
+                rpc_client.clone(),
+                Arc::clone(&shared.state),
+                peer,
+                remote,
+                shared.downloads.clone(),
+            )
+            .await
+            .map(Some)
+        };
 
         match sync_result {
             Ok(None) => {}
@@ -1487,6 +1498,25 @@ mod tests {
     use super::*;
     use crate::state::FolderState;
     use std::fs;
+
+    #[tokio::test]
+    async fn pinned_replica_only_adopts_the_writers_gc_watermark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = NodeId::from_bytes([1; 32]);
+        let former = NodeId::from_bytes([2; 32]);
+        let mut state = FolderState::new(tmp.path().to_owned(), former.to_string()).unwrap();
+        state.set_writer(writer, state.live_root_hash()).unwrap();
+        let state = Arc::new(RwLock::new(state));
+        let watermark = GcWatermark::from([(former.to_string(), 42)]);
+        merge_remote_gc_watermark(state.clone(), former, Some(&watermark))
+            .await
+            .unwrap();
+        assert!(state.read().await.gc_watermark().is_empty());
+        merge_remote_gc_watermark(state.clone(), writer, Some(&watermark))
+            .await
+            .unwrap();
+        assert_eq!(state.read().await.gc_watermark(), &watermark);
+    }
 
     #[test]
     fn stale_reports_do_not_authorize_tombstone_collection() {

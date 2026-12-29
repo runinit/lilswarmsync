@@ -36,6 +36,8 @@ pub struct LiveStatus {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<String>,
     pub lamport: u64,
     pub state_root: String,
     pub live_root: String,
@@ -202,13 +204,14 @@ pub async fn writer_loop(shared: crate::daemon::DaemonShared, info: DaemonInfo) 
 }
 
 pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonInfo) -> LiveStatus {
-    let (ready, lamport, state_root, live_root) = {
+    let (ready, lamport, state_root, live_root, writer_id) = {
         let state = shared.state.read().await;
         (
             state.is_ready(),
             state.lamport(),
             state.root_hash(),
             state.live_root_hash(),
+            state.writer().map(|id| id.to_string()),
         )
     };
     let members = shared.group.read().await.members();
@@ -246,6 +249,7 @@ pub(crate) async fn collect(shared: &crate::daemon::DaemonShared, info: &DaemonI
         port: info.port,
         mode: info.mode.clone(),
         name: info.name.clone(),
+        writer_id,
         lamport,
         state_root: hex(state_root),
         live_root: hex(live_root),
@@ -384,6 +388,7 @@ mod tests {
             port: 4000,
             mode: "fs-events".into(),
             name: Some("alpha".into()),
+            writer_id: None,
             lamport: 7,
             state_root: "aa".into(),
             live_root: "bb".into(),

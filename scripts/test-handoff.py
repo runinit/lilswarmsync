@@ -84,6 +84,92 @@ class Handoff(unittest.TestCase):
             self.assertGreaterEqual(len(set(response["matched"])), peers)
         return response
 
+    def node_id(self, node):
+        peers = subprocess.check_output([BINARY, "peers", self.root / node], env=ENV, timeout=5, text=True)
+        return next(line.split()[1] for line in peers.splitlines() if "[self]" in line)
+
+    def set_writer(self, node, writer, checkpoint):
+        result = subprocess.check_output(
+            [BINARY, "set-writer", self.root / node, writer, "--checkpoint", checkpoint],
+            env=ENV, timeout=10, text=True)
+        self.assertEqual(json.loads(result)["writer_id"], writer)
+        self.assertEqual(self.status(node)["writer_id"], writer)
+
+    def test_promoted_writer_survives_stale_rejoin(self):
+        self.start("a")
+        self.start("b", "a")
+        empty = self.barrier("wait", "a", 1)["checkpoint"]
+        # Arrange the tie so ordinary Lamport ordering would pick the old writer.
+        ids = {n: self.node_id(n) for n in "ab"}
+        old, new = sorted(ids, key=ids.get, reverse=True)
+        for n in ids:
+            self.set_writer(n, ids[old], empty)
+        source, promoted = (self.root / n / "dump.rdb" for n in (old, new))
+        source.write_bytes(b"through 16")
+        # The poller hasn't indexed this save. A stale approval must still fail.
+        self.assertFalse(self.control(old, "set_writer", writer_id=ids[new], checkpoint=empty)["ok"])
+        self.assertEqual(self.status(old)["writer_id"], ids[old])
+        saved = self.barrier("flush", old, 1)["checkpoint"]
+        self.assertEqual(promoted.read_bytes(), b"through 16")
+
+        # Crash after the save but before the next scan.
+        source.write_bytes(b"through 24")
+        self.processes[old].kill()
+        self.processes[old].wait(timeout=5)
+        self.stop(old)
+        for writer, checkpoint in [(ids[new], empty), ("0" * 64, saved), ("bad", saved)]:
+            self.assertFalse(self.control(new, "set_writer", writer_id=writer, checkpoint=checkpoint)["ok"])
+            self.assertEqual(self.status(new)["writer_id"], ids[old])
+        self.set_writer(new, ids[new], saved)
+        promoted.write_bytes(b"through 16 + resumed")
+        current = self.barrier("flush", new, 0)["checkpoint"]
+        self.stop(new)
+        self.start(new)
+        self.start(old, new)
+        for n in (new, old):
+            self.assertEqual(self.status(n)["writer_id"], ids[n])
+            self.barrier("wait", n, 1, timeout=1, success=False)
+            self.assertTrue(self.status(n)["degraded"])
+        self.assertEqual(self.status(new)["lamport"], self.status(old)["lamport"])
+        self.assertEqual(source.read_bytes(), b"through 24")
+        self.assertEqual(promoted.read_bytes(), b"through 16 + resumed")
+
+        # Higher versions, new files and deletes from the old writer stay out too.
+        (self.root / old / "foreign").write_bytes(b"stray")
+        source.unlink()
+        self.barrier("flush", old, 0)
+        self.barrier("wait", new, 1, timeout=1, success=False)
+        self.assertEqual(self.barrier("wait", new, 0)["checkpoint"], current)
+        self.assertFalse((self.root / new / "foreign").exists())
+        self.assertEqual(promoted.read_bytes(), b"through 16 + resumed")
+
+    def test_planned_writer_switch_and_replica_isolation(self):
+        self.start("a")
+        self.start("b", "a")
+        self.start("c", "ab")
+        empty = self.barrier("wait", "a", 2)["checkpoint"]
+        ids = {n: self.node_id(n) for n in "abc"}
+        for n in "abc":
+            self.set_writer(n, ids["a"], empty)
+        (self.root / "a/key").write_bytes(b"first")
+        saved = self.barrier("flush", "a", 2)["checkpoint"]
+        for n in "bac":
+            self.set_writer(n, ids["b"], saved)
+        (self.root / "b/key").write_bytes(b"second")
+        self.barrier("flush", "b", 2)
+        for n in "ac":
+            self.assertEqual((self.root / n / "key").read_bytes(), b"second")
+        (self.root / "b/key").unlink()
+        self.barrier("flush", "b", 2)
+        self.eventually(lambda: all(self.status(n)["state_root"] ==
+                                    self.status(n)["live_root"] for n in "abc"))
+        (self.root / "a/stray").write_bytes(b"unapproved")
+        self.barrier("flush", "a", 0)
+        self.barrier("wait", "c", 2, timeout=1, success=False)
+        for n in "bc":
+            self.assertFalse((self.root / n / "stray").exists())
+            self.assertFalse((self.root / n / "key").exists())
+
     def partial_routes(self, seeds, edge):
         for node, targets in zip("abcd", seeds):
             self.start(node, targets)

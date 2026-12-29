@@ -115,6 +115,20 @@ async fn run(cli: Cli) -> io::Result<()> {
         Command::DumpState { folder, prefix } => {
             return dump_state_cmd(&folder, prefix.as_deref());
         }
+        Command::SetWriter {
+            folder,
+            writer_id,
+            checkpoint,
+        } => {
+            return control_cmd(
+                &folder,
+                &control::ControlRequest::SetWriter {
+                    writer_id: writer_id.to_string(),
+                    checkpoint,
+                },
+            )
+            .await;
+        }
         Command::Flush {
             folder,
             peers,

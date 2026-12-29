@@ -34,6 +34,7 @@ impl Cli {
                 | Command::Peers { .. }
                 | Command::DumpState { .. }
                 | Command::Flush { .. }
+                | Command::SetWriter { .. }
                 | Command::Wait { .. }
                 | Command::Rescan { .. }
                 | Command::Ping { .. }
@@ -185,6 +186,17 @@ pub enum Command {
     },
     /// Print a new random group key (for --group-key-file)
     Keygen,
+    /// Pin this folder to one writer after fencing the previous app.
+    /// Run locally on each member, starting with the new writer.
+    SetWriter {
+        /// Folder of the running daemon
+        folder: PathBuf,
+        /// Full node ID of the only peer allowed to supply changes
+        writer_id: NodeId,
+        /// Require an exact, freshly scanned local live root
+        #[arg(long, value_name = "LIVE_ROOT")]
+        checkpoint: String,
+    },
     /// Rescan now and wait until peers hold this node's state (exit 1 on
     /// timeout). Run before a container stops or a task moves.
     Flush {

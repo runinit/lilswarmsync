@@ -13,6 +13,7 @@
 //! * `{"cmd":"status"}`: the same live snapshot as `.lil/status.json`.
 //! * `stop`: the background owner accepts its own PID and folder device/inode.
 //! * `{"cmd":"rescan"}`: scan the whole folder now and announce changes.
+//! * `set_writer`: pin local pulls to writer_id after verifying checkpoint.
 //! * `{"cmd":"flush","min_peers":1,"timeout_ms":30000}`: rescan, then wait
 //!   until at least `min_peers` active peers (default: all, and at least
 //!   one) hold this node's state. Use before a task moves to another node.
@@ -73,6 +74,10 @@ pub enum ControlRequest {
         folder: [u64; 2],
     },
     Rescan,
+    SetWriter {
+        writer_id: String,
+        checkpoint: String,
+    },
     Flush {
         #[serde(default)]
         min_peers: Option<usize>,
@@ -194,6 +199,33 @@ async fn handle(request: ControlRequest, shared: &DaemonShared, info: &DaemonInf
             Ok(_) => json!({ "ok": false, "error": "scan superseded by deferred rescan" }),
             Err(err) => scan_error(err),
         },
+        ControlRequest::SetWriter {
+            writer_id,
+            checkpoint,
+        } => {
+            let Ok(writer) = writer_id.parse::<NodeId>() else {
+                return json!({"ok": false, "error": "expected a full writer node ID"});
+            };
+            let Ok(hash) = blake3::Hash::from_hex(&checkpoint) else {
+                return json!({"ok": false, "error": "checkpoint must be a 64-digit hex live root"});
+            };
+            // Drain any old pull before validating the disk. Keep the gate
+            // through publication of the durable policy to queued probes.
+            let _gate = shared.reconcile_gate.lock().await;
+            if let Err(err) = apply_filesystem_paths(shared, Vec::new()).await {
+                return scan_error(err);
+            }
+            let mut state = shared.state.write().await;
+            let group = shared.group.read().await;
+            if !group.is_active_member(&writer) {
+                return json!({"ok": false, "error": "writer must be an active member"});
+            }
+            if let Err(err) = state.set_writer(writer, *hash.as_bytes()) {
+                return json!({"ok": false, "error": err.to_string()});
+            }
+            tracing::info!("pinned local writer {writer} at {hash}");
+            json!({"ok": true, "writer_id": writer.to_string(), "checkpoint": hash.to_string()})
+        }
         ControlRequest::Flush {
             min_peers,
             timeout_ms,
@@ -276,7 +308,10 @@ async fn barrier(
     let mut announced = None;
     let mut requested = catch_up.then(HashMap::new);
     loop {
-        let snapshot = StateSnapshot::from_state(&*shared.state.read().await);
+        let (snapshot, writer) = {
+            let state = shared.state.read().await;
+            (StateSnapshot::from_state(&state), state.writer())
+        };
         if !snapshot.ready {
             if Instant::now() >= deadline {
                 return json!({
@@ -327,6 +362,7 @@ async fn barrier(
             let state = shared.state.read().await;
             let group = shared.group.read().await;
             state.is_ready()
+                && state.writer() == writer
                 && (state.root_hash(), state.live_root_hash()) == current
                 && group.active_peers() == peers
         };
@@ -342,6 +378,7 @@ async fn barrier(
                 "state_root": hex(current.0),
                 "live_root": hex(current.1),
                 "checkpoint": hex(current.1),
+                "writer_id": writer.map(|id| id.to_string()),
                 "matched": matched,
                 "needed": needed,
                 "waited_ms": waited_ms,
@@ -440,7 +477,7 @@ fn client_timeout(request: &ControlRequest) -> Duration {
     match request {
         ControlRequest::Ping | ControlRequest::Stop { .. } => CLIENT_TIMEOUT_PING,
         ControlRequest::Status => CLIENT_TIMEOUT_STATUS,
-        ControlRequest::Rescan => CLIENT_TIMEOUT_RESCAN,
+        ControlRequest::Rescan | ControlRequest::SetWriter { .. } => CLIENT_TIMEOUT_RESCAN,
         ControlRequest::Flush { timeout_ms, .. }
         | ControlRequest::Wait { timeout_ms, .. }
         | ControlRequest::WaitCheckpoint { timeout_ms, .. } => {
