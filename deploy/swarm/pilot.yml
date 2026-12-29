@@ -1,0 +1,27 @@
+# Second compose file after stack.yml, for the disposable stack "lsspilot".
+services:
+  lilswarmsync:
+    image: ${LILSWARMSYNC_IMAGE:?set the tested image tag}
+    environment:
+      LILSWARMSYNC_SEEDS: tasks.lsspilot_lilswarmsync:7420
+    volumes:
+      - type: bind
+        source: /var/lib/lilswarmsync-pilot
+        target: /data
+    deploy:
+      labels:
+        traefik.enable: "false"
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+networks:
+  lilswarmsync:
+    driver: overlay
+    internal: true
+
+secrets:
+  lilswarmsync_group_key:
+    name: lsspilot_group_key
+    external: true

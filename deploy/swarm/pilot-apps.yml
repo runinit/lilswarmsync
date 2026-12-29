@@ -1,0 +1,44 @@
+# Deploy as "lssapps" only after both subdirectories have synced.
+services:
+  web:
+    image: busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+    user: "1000:1000"
+    command: ["httpd", "-f", "-p", "127.0.0.1:8080", "-h", "/site"]
+    read_only: true
+    volumes:
+      - /var/lib/lilswarmsync-pilot/site:/site:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+    deploy:
+      mode: global
+      labels:
+        traefik.enable: "false"
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 32M
+
+  redis:
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    user: "999:1000"
+    command: ["redis-server", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", "/data"]
+    read_only: true
+    volumes:
+      - /var/lib/lilswarmsync-pilot/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${REDIS_NODE:?choose the verified writer}
+      labels:
+        traefik.enable: "false"
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+
+networks:
+  default:
+    internal: true
